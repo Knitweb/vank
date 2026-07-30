@@ -8,6 +8,19 @@ need full PoUW re-verification the way a worker's arbitrary computation would;
 it only needs a signed orderbook log so any peer can audit that a trade was
 matched fairly from the orders actually posted.
 
+Every order must carry a matching :class:`~knitweb.fabric.attest.Attestation`
+before it can rest on the book or execute a match — the same author-binding
+contract ``knitweb_vank``'s ``Ballot``/``PersonhoodTicket`` flow already relies
+on, applied here so a peer cannot post or fill an order under an address it
+doesn't hold the key for. Matching also refuses to cross a taker against its
+own resting order on the opposite side (wash-trade prevention): without this, a
+single owner could cross their own buy and sell to fake volume or trust
+history. Both properties mirror the archived ``Knitweb/bt`` orderbook
+(``src/bt/orderbook.py``'s ``SignedOrder.verify()`` and its
+``buy.maker == sell.maker`` skip) — that repo's DEX code was shelved, not
+absorbed into anything live, so this reimplements the same two protections
+natively against this module's own record shape rather than depending on it.
+
 Scope, deliberately narrow (per the architecture-status "next horizon" note):
 this module matches orders and returns ``Trade`` records. It holds no keys and
 moves no value itself — the caller settles a matched trade with the existing
@@ -23,6 +36,9 @@ import hashlib
 from dataclasses import dataclass, field
 from enum import Enum
 
+from knitweb.core import crypto
+from knitweb.fabric.attest import Attestation
+
 __all__ = [
     "Side",
     "LimitOrder",
@@ -36,7 +52,7 @@ class Side(Enum):
     SELL = "sell"  # selling `base` for `quote`
 
 
-def _trade_id(buy_order: str, sell_order: str, amount: int, price: int, timestamp: float) -> str:
+def _trade_id(buy_order: str, sell_order: str, amount: int, price: int, timestamp: int) -> str:
     """Content-derived trade id: any peer recomputing the same match gets the same id.
 
     Domain-separated SHA-256 over the matched fields, mirroring the digest convention
@@ -49,13 +65,13 @@ def _trade_id(buy_order: str, sell_order: str, amount: int, price: int, timestam
 @dataclass
 class LimitOrder:
     id: str
-    owner: str            # PLS address / pubkey placing the order
+    owner: str            # PLS address placing the order (must sign its own record)
     side: Side
     base: str              # token symbol being bought/sold
     quote: str              # token symbol the price is denominated in
     amount: int            # amount of `base`, in its smallest unit (matches Knit.amount)
     price: int             # vfloat-scaled (SCALE = 10**18): quote per 1 base
-    created_at: float
+    created_at: int         # epoch seconds — canonical.encode() rejects floats
     active: bool = True
     filled: int = 0
 
@@ -64,10 +80,32 @@ class LimitOrder:
             raise ValueError("amount must be positive")
         if self.price <= 0:
             raise ValueError("price must be positive")
+        if not isinstance(self.created_at, int) or isinstance(self.created_at, bool):
+            raise TypeError("created_at must be an int (epoch seconds)")
+        if self.created_at < 0:
+            raise ValueError("created_at must be >= 0")
 
     @property
     def remaining(self) -> int:
         return self.amount - self.filled
+
+    def as_record(self) -> dict:
+        """Canonical fields this order's owner signs — this module's Sybil/forgery seam.
+
+        Deliberately excludes ``active``/``filled``: those are this book's own mutable
+        fill-state, not part of the owner's original claim, so refilling an order never
+        invalidates its attestation.
+        """
+        return {
+            "id": self.id,
+            "owner": self.owner,
+            "side": self.side.value,
+            "base": self.base,
+            "quote": self.quote,
+            "amount": self.amount,
+            "price": self.price,
+            "created_at": self.created_at,
+        }
 
 
 @dataclass
@@ -79,7 +117,7 @@ class Trade:
     quote: str
     amount: int          # base amount exchanged
     price: int            # vfloat-scaled price the trade executed at (maker's price)
-    timestamp: float
+    timestamp: int         # epoch seconds — canonical.encode() rejects floats
 
     def as_log_dict(self) -> dict:
         """Canonical fields for a signed orderbook log entry.
@@ -118,11 +156,12 @@ class OrderBook:
         self._orders: list[LimitOrder] = []
         self._trades: list[Trade] = []
 
-    def post_order(self, order: LimitOrder) -> None:
+    def post_order(self, order: LimitOrder, attestation: Attestation) -> None:
         if order.base != self.base or order.quote != self.quote:
             raise ValueError(
                 f"order is for {order.base}/{order.quote}, book is {self.base}/{self.quote}"
             )
+        self._verify_order(order, attestation)
         self._orders.append(order)
 
     def open_orders(self, side: Side | None = None) -> list[LimitOrder]:
@@ -131,7 +170,21 @@ class OrderBook:
             if o.active and o.remaining > 0 and (side is None or o.side is side)
         ]
 
-    def match(self, taker: LimitOrder, *, timestamp: float) -> list[Trade]:
+    @staticmethod
+    def _verify_order(order: LimitOrder, attestation: Attestation) -> None:
+        """Refuse an order that isn't provably signed by its own claimed owner.
+
+        Mirrors the archived bt orderbook's ``SignedOrder.verify()`` gate, built on
+        this codebase's own attestation primitive instead of a bt-specific type.
+        """
+        if not crypto.is_valid_address(order.owner):
+            raise ValueError("order owner must be a valid PLS address")
+        if attestation.record != order.as_record():
+            raise ValueError("attestation does not match this order's own fields")
+        if not attestation.verify(author_field="owner"):
+            raise ValueError("attestation signature does not verify for this order's owner")
+
+    def match(self, taker: LimitOrder, attestation: Attestation, *, timestamp: int) -> list[Trade]:
         """Cross ``taker`` against resting orders on the opposite side, then rest it.
 
         A BUY taker crosses SELL orders priced at or below ``taker.price``, cheapest
@@ -139,14 +192,18 @@ class OrderBook:
         priciest first. Ties break by order id — a total order every peer computes
         identically, since wall-clock insertion time is not shared across peers.
         ``taker`` is posted to the book afterward (fully filled orders are inactive
-        but stay in the log for audit).
+        but stay in the log for audit). A resting order belonging to the same
+        ``owner`` as the taker is never a match candidate (wash-trade prevention) —
+        one owner cannot cross their own buy and sell to fake volume or trust
+        history.
         """
         if taker.base != self.base or taker.quote != self.quote:
             raise ValueError(
                 f"order is for {taker.base}/{taker.quote}, book is {self.base}/{self.quote}"
             )
+        self._verify_order(taker, attestation)
         opposite = Side.SELL if taker.side is Side.BUY else Side.BUY
-        book = self.open_orders(opposite)
+        book = [o for o in self.open_orders(opposite) if o.owner != taker.owner]
         if taker.side is Side.BUY:
             candidates = sorted(
                 (o for o in book if o.price <= taker.price), key=lambda o: (o.price, o.id)
