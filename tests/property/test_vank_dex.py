@@ -1,10 +1,10 @@
-"""Property tests for vank.dex — limit-order matching, price-time priority, determinism.
+"""Property tests for vank.dex — ported bt orderbook algorithm: batch clearing,
+price-time priority, partial/min-quantity fills, wash-trade prevention, expiry,
+and trust-gated matching. Determinism (any peer recomputing the match agrees)
+and attestation/ownership guards are covered alongside.
 
-vank.dex holds no keys and settles nothing itself; these tests check the matching
-engine's own invariants: determinism (any peer recomputing the same match gets the
-same trades), price-time priority, partial fills, attestation/ownership guards, and
-wash-trade prevention. Settlement via Knit/Fiber is the caller's responsibility and
-is out of scope here.
+vank.dex holds no keys and settles nothing itself; settlement via Knit/Fiber is
+the caller's responsibility and is out of scope here.
 """
 
 import pytest
@@ -12,14 +12,17 @@ import pytest
 from knitweb.core import crypto
 from knitweb.fabric.attest import attest
 
-from vank.dex import LimitOrder, OrderBook, Side, Trade
+from vank.dex import Asset, LimitOrder, OrderBook, Pair, Side, Trade, TrustAttestation, TrustBook
 
-_T0 = 1_700_000_000
 SCALE = 10 ** 18  # matches knitweb_vank.vfloat.SCALE
+_T0 = 1_700_000_000
+_EXP = _T0 + 3600
 
-# One real keypair per named test identity — reused across a test so "alice"
-# always resolves to the same address, the same way two orders from the same
-# real person would share a signing key.
+PAR = Asset(symbol="PAR", chain="knitweb")
+PLS = Asset(symbol="PLS", chain="knitweb")
+PAIR = Pair(base=PAR, quote=PLS)
+
+# One real keypair per named test identity, reused across a test.
 _KEYS = {name: crypto.generate_keypair() for name in ("alice", "bob", "carol")}
 
 
@@ -28,229 +31,290 @@ def _addr(name):
     return crypto.address(pub)
 
 
-def _order(id, owner_name, side, amount, price, base="PAR", quote="PLS", created_at=_T0):
-    """Build a signed (order, attestation) pair for ``owner_name``."""
+def _order(
+    owner_name, side, price_atoms, quantity_atoms, *, nonce,
+    pair=PAIR, created_at=_T0, expires_at=_EXP,
+    min_quantity_atoms=0, trust_min=0,
+):
     priv, _ = _KEYS[owner_name]
     order = LimitOrder(
-        id=id, owner=_addr(owner_name), side=side, base=base, quote=quote,
-        amount=amount, price=price, created_at=created_at,
+        owner=_addr(owner_name), pair=pair, side=side,
+        price_atoms=price_atoms, quantity_atoms=quantity_atoms,
+        expires_at=expires_at, nonce=nonce, created_at=created_at,
+        min_quantity_atoms=min_quantity_atoms, trust_min=trust_min,
     )
     attestation = attest(order.as_record(), priv, author_field="owner")
     return order, attestation
 
 
-# ── Basic matching ────────────────────────────────────────────────────────────
+# ── Asset / Pair ───────────────────────────────────────────────────────────────
 
-def test_buy_crosses_a_cheaper_resting_sell():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=100, price=3 * SCALE)  # willing to pay more
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert len(trades) == 1
-    t = trades[0]
-    assert t.amount == 100
-    assert t.price == 2 * SCALE  # maker's (resting) price wins, not the taker's
-    assert t.buy_order == "b1" and t.sell_order == "s1"
+def test_asset_requires_symbol_and_chain():
+    with pytest.raises(ValueError):
+        Asset(symbol="", chain="knitweb")
+    with pytest.raises(ValueError):
+        Asset(symbol="PAR", chain="")
 
 
-def test_no_match_when_no_crossing_price():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=5 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=100, price=3 * SCALE)  # won't pay enough
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert trades == []
-    assert buy in book.open_orders(Side.BUY)  # rests on the book unfilled
+def test_pair_rejects_identical_assets():
+    with pytest.raises(ValueError):
+        Pair(base=PAR, quote=PAR)
 
 
-def test_sell_crosses_a_higher_resting_buy():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("b1", "bob", Side.BUY, amount=50, price=4 * SCALE))
-    sell, sell_att = _order("s1", "alice", Side.SELL, amount=50, price=3 * SCALE)  # accepts less
-    trades = book.match(sell, sell_att, timestamp=_T0)
-    assert len(trades) == 1
-    assert trades[0].price == 4 * SCALE  # maker's price
+def test_pair_symbol_is_base_slash_quote():
+    assert PAIR.symbol == "PAR/PLS"
 
 
-# ── Price-time priority ───────────────────────────────────────────────────────
+# ── LimitOrder validation ───────────────────────────────────────────────────────
 
-def test_cheapest_sell_fills_first_for_a_buy_taker():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s_expensive", "alice", Side.SELL, amount=100, price=3 * SCALE))
-    book.post_order(*_order("s_cheap", "carol", Side.SELL, amount=100, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=100, price=3 * SCALE)
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert len(trades) == 1
-    assert trades[0].sell_order == "s_cheap"
+def test_limit_order_rejects_nonpositive_price_or_quantity():
+    with pytest.raises(ValueError):
+        _order("alice", Side.SELL, price_atoms=0, quantity_atoms=10, nonce="n1")
+    with pytest.raises(ValueError):
+        _order("alice", Side.SELL, price_atoms=SCALE, quantity_atoms=0, nonce="n2")
 
 
-def test_priciest_buy_fills_first_for_a_sell_taker():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("b_low", "alice", Side.BUY, amount=100, price=2 * SCALE))
-    book.post_order(*_order("b_high", "carol", Side.BUY, amount=100, price=3 * SCALE))
-    sell, sell_att = _order("s1", "bob", Side.SELL, amount=100, price=2 * SCALE)
-    trades = book.match(sell, sell_att, timestamp=_T0)
-    assert len(trades) == 1
-    assert trades[0].buy_order == "b_high"
+def test_limit_order_requires_a_nonce():
+    with pytest.raises(ValueError):
+        LimitOrder(
+            owner=_addr("alice"), pair=PAIR, side=Side.SELL,
+            price_atoms=SCALE, quantity_atoms=10,
+            expires_at=_EXP, nonce="", created_at=_T0,
+        )
 
 
-def test_equal_price_ties_break_by_order_id_deterministically():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s_zzz", "alice", Side.SELL, amount=50, price=2 * SCALE))
-    book.post_order(*_order("s_aaa", "carol", Side.SELL, amount=50, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=50, price=2 * SCALE)
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert trades[0].sell_order == "s_aaa"  # lexicographically-smaller id wins the tie
+def test_limit_order_rejects_expiry_not_after_created_at():
+    with pytest.raises(ValueError):
+        _order("alice", Side.SELL, SCALE, 10, nonce="n1", created_at=_T0, expires_at=_T0)
 
 
-# ── Partial fills ──────────────────────────────────────────────────────────────
-
-def test_partial_fill_across_multiple_makers():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=30, price=2 * SCALE))
-    book.post_order(*_order("s2", "carol", Side.SELL, amount=30, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=50, price=2 * SCALE)
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert sum(t.amount for t in trades) == 50
-    assert len(trades) == 2
-    # 20 of s2 remains resting
-    remaining_sells = book.open_orders(Side.SELL)
-    assert len(remaining_sells) == 1
-    assert remaining_sells[0].remaining == 10
+def test_limit_order_rejects_trust_min_out_of_bounds():
+    with pytest.raises(ValueError):
+        _order("alice", Side.SELL, SCALE, 10, nonce="n1", trust_min=101)
+    with pytest.raises(ValueError):
+        _order("alice", Side.SELL, SCALE, 10, nonce="n1", trust_min=-1)
 
 
-def test_fully_filled_maker_leaves_the_book():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=50, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=50, price=2 * SCALE)
-    book.match(buy, buy_att, timestamp=_T0)
-    assert book.open_orders(Side.SELL) == []
+def test_limit_order_rejects_min_quantity_above_quantity():
+    with pytest.raises(ValueError):
+        _order("alice", Side.SELL, SCALE, 10, nonce="n1", min_quantity_atoms=11)
 
 
-def test_partially_filled_taker_rests_for_the_remainder():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=20, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=50, price=2 * SCALE)
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert sum(t.amount for t in trades) == 20
-    resting_buys = book.open_orders(Side.BUY)
-    assert len(resting_buys) == 1 and resting_buys[0].remaining == 30
+def test_order_id_is_content_derived_and_stable():
+    order_a, _ = _order("alice", Side.SELL, SCALE, 10, nonce="same")
+    order_b, _ = _order("alice", Side.SELL, SCALE, 10, nonce="same")
+    assert order_a.order_id == order_b.order_id  # identical content -> identical id
 
 
-# ── Determinism (any peer recomputing the match agrees) ───────────────────────
-
-def test_trade_id_is_deterministic_from_matched_fields():
-    book_a = OrderBook("PAR", "PLS")
-    book_a.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE))
-    buy_a, buy_a_att = _order("b1", "bob", Side.BUY, amount=100, price=2 * SCALE)
-    trades_a = book_a.match(buy_a, buy_a_att, timestamp=_T0)
-
-    book_b = OrderBook("PAR", "PLS")  # a second, independent "peer" recomputing the same match
-    book_b.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE))
-    buy_b, buy_b_att = _order("b1", "bob", Side.BUY, amount=100, price=2 * SCALE)
-    trades_b = book_b.match(buy_b, buy_b_att, timestamp=_T0)
-
-    assert trades_a[0].id == trades_b[0].id
-
-
-def test_trade_log_dict_is_stable_and_complete():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE))
-    buy, buy_att = _order("b1", "bob", Side.BUY, amount=100, price=2 * SCALE)
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    d = trades[0].as_log_dict()
-    assert d == {
-        "id": trades[0].id, "buy_order": "b1", "sell_order": "s1",
-        "base": "PAR", "quote": "PLS", "amount": 100, "price": 2 * SCALE, "timestamp": _T0,
-    }
-
-
-# ── Wash-trade prevention ──────────────────────────────────────────────────────
-
-def test_owner_cannot_cross_their_own_resting_order():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE))
-    buy, buy_att = _order("b1", "alice", Side.BUY, amount=100, price=2 * SCALE)  # same owner
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert trades == []  # no self-trade
-    assert book.open_orders(Side.SELL)[0].remaining == 100  # alice's sell untouched
-    assert buy in book.open_orders(Side.BUY)  # alice's buy rests instead
-
-
-def test_wash_trade_skip_falls_through_to_a_real_counterparty():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s_self", "alice", Side.SELL, amount=100, price=2 * SCALE))  # would wash-trade
-    book.post_order(*_order("s_real", "carol", Side.SELL, amount=100, price=2 * SCALE))  # genuine counterparty
-    buy, buy_att = _order("b1", "alice", Side.BUY, amount=100, price=2 * SCALE)
-    trades = book.match(buy, buy_att, timestamp=_T0)
-    assert len(trades) == 1
-    assert trades[0].sell_order == "s_real"  # matched carol, skipped alice's own sell
-    assert book.open_orders(Side.SELL)[0].id == "s_self"  # alice's sell still resting, untouched
+def test_order_id_changes_with_nonce():
+    order_a, _ = _order("alice", Side.SELL, SCALE, 10, nonce="n1")
+    order_b, _ = _order("alice", Side.SELL, SCALE, 10, nonce="n2")
+    assert order_a.order_id != order_b.order_id
 
 
 # ── Attestation / ownership guards ─────────────────────────────────────────────
 
-def test_post_order_rejects_a_forged_record():
-    book = OrderBook("PAR", "PLS")
-    order, attestation = _order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE)
+def test_add_rejects_a_forged_record():
+    book = OrderBook(PAIR)
+    order, attestation = _order("alice", Side.SELL, SCALE, 10, nonce="n1")
     tampered = LimitOrder(
-        id=order.id, owner=order.owner, side=order.side, base=order.base, quote=order.quote,
-        amount=999, price=order.price, created_at=order.created_at,  # amount changed post-signing
+        owner=order.owner, pair=order.pair, side=order.side,
+        price_atoms=order.price_atoms, quantity_atoms=999,  # changed post-signing
+        expires_at=order.expires_at, nonce=order.nonce, created_at=order.created_at,
     )
     with pytest.raises(ValueError):
-        book.post_order(tampered, attestation)
+        book.add(tampered, attestation)
 
 
-def test_attest_refuses_to_sign_a_record_under_someone_elses_address():
-    """attest() itself is the first guard: bob's key can't attest alice's order record
-    (the record's ``owner`` field doesn't match bob's derived address) — the property
-    ``_verify_order`` ultimately depends on."""
-    order, _ = _order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE)
+def test_attest_refuses_to_sign_under_someone_elses_address():
+    order, _ = _order("alice", Side.SELL, SCALE, 10, nonce="n1")
     with pytest.raises(ValueError):
         attest(order.as_record(), _KEYS["bob"][0], author_field="owner")
 
 
-def test_match_rejects_an_unattested_taker():
-    book = OrderBook("PAR", "PLS")
-    book.post_order(*_order("s1", "alice", Side.SELL, amount=100, price=2 * SCALE))
-    buy, _ = _order("b1", "bob", Side.BUY, amount=100, price=2 * SCALE)
-    _, wrong_attestation = _order("other", "carol", Side.BUY, amount=1, price=SCALE)
+def test_add_rejects_an_expired_order():
+    book = OrderBook(PAIR)
+    order, attestation = _order("alice", Side.SELL, SCALE, 10, nonce="n1", created_at=_T0, expires_at=_T0 + 10)
     with pytest.raises(ValueError):
-        book.match(buy, wrong_attestation, timestamp=_T0)
+        book.add(order, attestation, now=_T0 + 20)
 
 
-# ── Validation guards ──────────────────────────────────────────────────────────
-
-def test_order_book_rejects_same_base_and_quote():
+def test_add_rejects_wrong_market():
+    book = OrderBook(PAIR)
+    other_pair = Pair(base=PAR, quote=Asset(symbol="USD", chain="knitweb"))
+    order, attestation = _order("alice", Side.SELL, SCALE, 10, nonce="n1", pair=other_pair)
     with pytest.raises(ValueError):
-        OrderBook("PAR", "PAR")
+        book.add(order, attestation)
 
 
-def test_post_order_rejects_wrong_market():
-    book = OrderBook("PAR", "PLS")
-    order, attestation = _order("s1", "alice", Side.SELL, amount=10, price=SCALE, base="PAR", quote="USD")
+def test_add_is_idempotent_on_order_id():
+    book = OrderBook(PAIR)
+    order, attestation = _order("alice", Side.SELL, SCALE, 10, nonce="n1")
+    book.add(order, attestation)
+    book.add(order, attestation)  # re-adding the same order id is a no-op, not a duplicate
+    assert len(book.open_orders(Side.SELL)) == 1
+
+
+# ── Basic batch matching ────────────────────────────────────────────────────────
+
+def test_buy_and_sell_cross_on_match():
+    # alice rests before bob's crossing buy arrives, so her price is the one honored.
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1", created_at=_T0))
+    book.add(*_order("bob", Side.BUY, 3 * SCALE, 100, nonce="b1", created_at=_T0 + 1))  # willing to pay more
+    trades = book.match()
+    assert len(trades) == 1
+    assert trades[0].price_atoms == 2 * SCALE  # earlier-resting order's price wins
+    assert trades[0].quantity_atoms == 100
+
+
+def test_no_match_when_no_crossing_price():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 5 * SCALE, 100, nonce="s1"))
+    book.add(*_order("bob", Side.BUY, 3 * SCALE, 100, nonce="b1"))
+    assert book.match() == []
+    assert len(book.open_orders(Side.BUY)) == 1  # rests unfilled
+
+
+def test_cheapest_sell_matches_first():
+    # Both sells rest before bob's buy arrives, so "the earlier order's price is
+    # honored" and "the cheapest crossing sell is chosen" agree: carol's.
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 3 * SCALE, 100, nonce="s_exp", created_at=_T0))
+    book.add(*_order("carol", Side.SELL, 2 * SCALE, 100, nonce="s_cheap", created_at=_T0))
+    book.add(*_order("bob", Side.BUY, 3 * SCALE, 100, nonce="b1", created_at=_T0 + 1))
+    trades = book.match()
+    assert len(trades) == 1
+    assert trades[0].price_atoms == 2 * SCALE
+    assert trades[0].sell_owner == _addr("carol")
+
+
+def test_partial_fill_across_multiple_makers():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 30, nonce="s1"))
+    book.add(*_order("carol", Side.SELL, 2 * SCALE, 30, nonce="s2"))
+    book.add(*_order("bob", Side.BUY, 2 * SCALE, 50, nonce="b1"))
+    trades = book.match()
+    assert sum(t.quantity_atoms for t in trades) == 50
+    remaining = book.open_orders(Side.SELL)
+    assert len(remaining) == 1
+    assert remaining[0].remaining_atoms == 10
+
+
+# ── Wash-trade prevention ───────────────────────────────────────────────────────
+
+def test_owner_cannot_cross_their_own_resting_order():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1"))
+    book.add(*_order("alice", Side.BUY, 2 * SCALE, 100, nonce="b1"))  # same owner
+    assert book.match() == []
+    assert book.open_orders(Side.SELL)[0].remaining_atoms == 100
+    assert book.open_orders(Side.BUY)[0].remaining_atoms == 100
+
+
+def test_wash_trade_skip_falls_through_to_a_real_counterparty():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s_self"))  # would wash-trade
+    book.add(*_order("carol", Side.SELL, 2 * SCALE, 100, nonce="s_real"))  # genuine counterparty
+    book.add(*_order("alice", Side.BUY, 2 * SCALE, 100, nonce="b1"))
+    trades = book.match()
+    assert len(trades) == 1
+    assert trades[0].sell_owner == _addr("carol")
+    assert book.open_orders(Side.SELL)[0].order.owner == _addr("alice")  # alice's own sell untouched
+
+
+# ── Expiry / min-quantity guards ────────────────────────────────────────────────
+
+def test_match_ignores_expired_orders():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1", created_at=_T0, expires_at=_T0 + 10))
+    book.add(*_order("bob", Side.BUY, 2 * SCALE, 100, nonce="b1", created_at=_T0, expires_at=_EXP))
+    trades = book.match(now=_T0 + 20)  # alice's sell has expired by now
+    assert trades == []
+
+
+def test_min_quantity_blocks_a_too_small_fill():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1", min_quantity_atoms=60))
+    book.add(*_order("bob", Side.BUY, 2 * SCALE, 50, nonce="b1"))  # would only fill 50 < 60
+    assert book.match() == []
+
+
+# ── Trust-gated matching ────────────────────────────────────────────────────────
+
+def test_trust_min_without_a_trust_book_blocks_the_match():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1", trust_min=50))
+    book.add(*_order("bob", Side.BUY, 2 * SCALE, 100, nonce="b1"))
+    assert book.match() == []  # no trust_book supplied, but alice requires trust_min=50
+
+
+def test_trust_min_satisfied_by_a_scored_trust_book_allows_the_match():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1", trust_min=50))
+    book.add(*_order("bob", Side.BUY, 2 * SCALE, 100, nonce="b1"))
+
+    trust_book = TrustBook()
+    evidence = TrustAttestation(
+        issuer=_addr("carol"), subject=_addr("bob"), kind="settlement_history",
+        score_delta=80, issued_at=_T0, expires_at=_EXP, evidence="12 clean settlements",
+    )
+    trust_book.add(evidence, attest(evidence.as_record(), _KEYS["carol"][0], author_field="issuer"))
+
+    trades = book.match(trust_book=trust_book)
+    assert len(trades) == 1  # bob's score (80) >= alice's trust_min (50)
+
+
+def test_trust_book_score_clamped_and_explainable():
+    trust_book = TrustBook()
+    good = TrustAttestation(
+        issuer=_addr("carol"), subject=_addr("bob"), kind="uptime",
+        score_delta=90, issued_at=_T0, expires_at=_EXP, evidence="99.9% uptime", note="reliable relay",
+    )
+    bad = TrustAttestation(
+        issuer=_addr("alice"), subject=_addr("bob"), kind="dispute",
+        score_delta=-40, issued_at=_T0, expires_at=_EXP, evidence="one late settlement", note="single dispute",
+    )
+    trust_book.add(good, attest(good.as_record(), _KEYS["carol"][0], author_field="issuer"))
+    trust_book.add(bad, attest(bad.as_record(), _KEYS["alice"][0], author_field="issuer"))
+    assert trust_book.score(_addr("bob")) == 50  # 90 - 40, within 0-100
+    explanation = trust_book.explain(_addr("bob"))
+    assert "50/100" in explanation
+    assert "2 signed evidence" in explanation
+
+
+def test_trust_book_rejects_an_expired_attestation():
+    trust_book = TrustBook()
+    evidence = TrustAttestation(
+        issuer=_addr("carol"), subject=_addr("bob"), kind="uptime",
+        score_delta=50, issued_at=_T0, expires_at=_T0 + 10, evidence="uptime check",
+    )
     with pytest.raises(ValueError):
-        book.post_order(order, attestation)
-
-
-def test_match_rejects_wrong_market():
-    book = OrderBook("PAR", "PLS")
-    order, attestation = _order("b1", "bob", Side.BUY, amount=10, price=SCALE, base="PAR", quote="USD")
-    with pytest.raises(ValueError):
-        book.match(order, attestation, timestamp=_T0)
-
-
-def test_limit_order_rejects_nonpositive_amount_or_price():
-    with pytest.raises(ValueError):
-        _order("x", "alice", Side.SELL, amount=0, price=SCALE)
-    with pytest.raises(ValueError):
-        _order("x", "alice", Side.SELL, amount=10, price=0)
-    with pytest.raises(ValueError):
-        _order("x", "alice", Side.SELL, amount=-5, price=SCALE)
-
-
-def test_limit_order_rejects_non_int_created_at():
-    with pytest.raises(TypeError):
-        LimitOrder(
-            id="x", owner=_addr("alice"), side=Side.SELL, base="PAR", quote="PLS",
-            amount=10, price=SCALE, created_at=1_700_000_000.0,
+        trust_book.add(
+            evidence, attest(evidence.as_record(), _KEYS["carol"][0], author_field="issuer"),
+            now=_T0 + 20,
         )
+
+
+# ── Determinism (any peer recomputing the match agrees) ───────────────────────
+
+def test_match_is_deterministic_across_independent_peers():
+    def _build():
+        b = OrderBook(PAIR)
+        b.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1"))
+        b.add(*_order("bob", Side.BUY, 2 * SCALE, 100, nonce="b1"))
+        return b.match()
+
+    trades_a, trades_b = _build(), _build()
+    assert trades_a[0].trade_id == trades_b[0].trade_id
+
+
+def test_trade_log_dict_is_stable_and_complete():
+    book = OrderBook(PAIR)
+    book.add(*_order("alice", Side.SELL, 2 * SCALE, 100, nonce="s1"))
+    book.add(*_order("bob", Side.BUY, 2 * SCALE, 100, nonce="b1"))
+    trades = book.match()
+    d = trades[0].as_log_dict()
+    assert d["buy_owner"] == _addr("bob") and d["sell_owner"] == _addr("alice")
+    assert d["quantity_atoms"] == 100 and d["price_atoms"] == 2 * SCALE
+    assert "trade_id" in d and "quote_quantity_atoms" in d
