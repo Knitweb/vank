@@ -407,8 +407,9 @@ class OrderBook:
             if matched is None:
                 break
             buy, sell = matched
-            if buy.order.price_atoms < sell.order.price_atoms:
-                break
+            # _next_match already filters out any pair failing this, so it can never
+            # trigger here — documents the invariant rather than re-enforcing it.
+            assert buy.order.price_atoms >= sell.order.price_atoms
 
             quantity_atoms = min(buy.remaining_atoms, sell.remaining_atoms)
             resting = (
