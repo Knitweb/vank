@@ -11,9 +11,10 @@ the same ballot set, regardless of order:
     ``vbank-tally`` record with a Merkle ``ballot_root`` over the *included* ballot CIDs, so the
     exact set of counted ballots is publicly auditable and tamper-evident.
 
-This does NOT verify ballot signatures or personhood tickets — that is the gate's job at emit
-time (:func:`knitweb.personhood.gate.require_personhood`). The tally operates on records already
-admitted to the fabric; it only decides which of them count and produces the auditable result.
+:func:`tally` is the pure counter: it does NOT verify signatures or tickets, and accepts bare
+records or signed envelopes alike. Callers must pass verified ballots. :func:`collect_ballots`
+returns only validly signed envelopes, and every result function in :mod:`knitweb_vank.poll`
+re-verifies its input (see :mod:`knitweb_vank.signed`).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from typing import Iterable, List
 
 from knitweb.core import canonical, crypto
 from knitweb.fabric.web import Web
+from .signed import collect_signed, unwrap
 
 __all__ = ["BALLOT_KIND", "TALLY_KIND", "tally", "collect_ballots"]
 
@@ -30,21 +32,14 @@ TALLY_KIND = "vbank-tally"
 
 
 def collect_ballots(web: Web, scope: str, poll_id: str) -> List[dict]:
-    """Read every ``vbank-ballot`` record for ``(scope, poll_id)`` out of a woven Web.
+    """Read every validly signed ``vbank-ballot`` for ``(scope, poll_id)`` out of a woven Web.
 
     Closes the fabric loop: ballots woven via :meth:`VbankKnitweb.weave` are read back for
-    certification. Returned in deterministic CID order (the tally is order-independent
+    certification as signed envelopes (``{"record", "attestation"}``); bare, unsigned records
+    are ignored. Returned in deterministic record-CID order (the tally is order-independent
     regardless, but a stable order keeps downstream reproducible).
     """
-    found = [
-        record
-        for record in web.nodes.values()
-        if record.get("kind") == BALLOT_KIND
-        and record.get("scope") == scope
-        and record.get("poll_id") == poll_id
-    ]
-    found.sort(key=canonical.cid)
-    return found
+    return collect_signed(web, BALLOT_KIND, scope, poll_id)
 
 
 def tally(scope: str, poll_id: str, ballots: Iterable[dict],
@@ -66,7 +61,7 @@ def tally(scope: str, poll_id: str, ballots: Iterable[dict],
 
     # nullifier -> (seq, cid, choice) of the winning ballot for that voter
     winners: dict[str, tuple] = {}
-    for ballot in ballots:
+    for ballot in map(unwrap, ballots):
         if ballot.get("kind") != BALLOT_KIND:
             raise ValueError(f"not a {BALLOT_KIND}: {ballot.get('kind')!r}")
         if ballot.get("scope") != scope or ballot.get("poll_id") != poll_id:

@@ -28,6 +28,7 @@ from knitweb.fabric.attest import Attestation, attest
 from knitweb.fabric.web import Web
 from knitweb.personhood.gate import PersonhoodTicket
 from .poll import POLL_KIND
+from .signed import collect_signed, signed_records
 from .tally import BALLOT_KIND
 
 __all__ = [
@@ -92,16 +93,8 @@ def emit_delegation(delegation: Delegation, ticket: PersonhoodTicket, delegator_
 
 
 def collect_delegations(web: Web, scope: str, poll_id: str) -> List[dict]:
-    """Read every ``vbank-delegation`` record for ``(scope, poll_id)`` from a woven Web."""
-    found = [
-        record
-        for record in web.nodes.values()
-        if record.get("kind") == DELEGATION_KIND
-        and record.get("scope") == scope
-        and record.get("poll_id") == poll_id
-    ]
-    found.sort(key=canonical.cid)
-    return found
+    """Read every validly signed ``vbank-delegation`` envelope for ``(scope, poll_id)``."""
+    return collect_signed(web, DELEGATION_KIND, scope, poll_id)
 
 
 def _direct_choices(ballots: List[dict]) -> Dict[str, int]:
@@ -184,8 +177,12 @@ def resolve_liquid(direct_choices: Dict[str, int], delegations: Dict[str, str],
 
 
 def liquid_result_record(poll_record: dict, ballots: List[dict], delegations: List[dict],
-                         authority_addr: str, weights: Dict[str, int] | None = None) -> dict:
+                         authority_addr: str, weights: Dict[str, int] | None = None,
+                         tickets: list | None = None) -> dict:
     """The deterministic ``vbank-liquid-result`` record — pure, unsigned.
+
+    Ballots and delegations are signed envelopes; unsigned ones are skipped. ``tickets``
+    ticket-gate both (see :mod:`knitweb_vank.signed`).
 
     Counts only in-window, choice-valid direct ballots, then flows delegated weight via
     :func:`resolve_liquid`. Shared by :func:`certify_liquid_result` (signs) and
@@ -202,7 +199,7 @@ def liquid_result_record(poll_record: dict, ballots: List[dict], delegations: Li
     # Count only well-formed, in-window ballots for THIS poll; skip anything else (a single
     # malformed/foreign admitted ballot must not block certification — same rule as delegations).
     in_window: List[dict] = []
-    for ballot in ballots:
+    for ballot in signed_records(ballots, tickets):
         if ballot.get("kind") != BALLOT_KIND:
             continue
         if ballot.get("scope") != scope or ballot.get("poll_id") != poll_id:
@@ -220,7 +217,9 @@ def liquid_result_record(poll_record: dict, ballots: List[dict], delegations: Li
     direct = _direct_choices(in_window)
     # Bind delegations to THIS poll, exactly as ballots are bound above — otherwise a delegation
     # signed for a different poll/scope would inflate this tally yet still pass independent audit.
-    scoped = [d for d in delegations if d.get("scope") == scope and d.get("poll_id") == poll_id]
+    scoped = [d for d in signed_records(delegations, tickets)
+              if d.get("kind") == DELEGATION_KIND
+              and d.get("scope") == scope and d.get("poll_id") == poll_id]
     deleg = delegation_map(scoped)
     counts = resolve_liquid(direct, deleg, weights)
     results = [[choice, counts[choice]] for choice in sorted(counts)]
@@ -252,17 +251,20 @@ def liquid_result_record(poll_record: dict, ballots: List[dict], delegations: Li
 
 
 def certify_liquid_result(poll_record: dict, ballots: List[dict], delegations: List[dict],
-                          authority_priv: str, weights: Dict[str, int] | None = None) -> Attestation:
+                          authority_priv: str, weights: Dict[str, int] | None = None,
+                          tickets: list | None = None) -> Attestation:
     """Sign a liquid result (only the poll's defining authority may certify it)."""
     authority_addr = crypto.address(crypto.public_from_private(authority_priv))
     if poll_record.get("authority") != authority_addr:
         raise ValueError("only the defining authority may certify this liquid result")
-    record = liquid_result_record(poll_record, ballots, delegations, authority_addr, weights)
+    record = liquid_result_record(poll_record, ballots, delegations, authority_addr, weights,
+                                  tickets)
     return attest(record, authority_priv, author_field="authority")
 
 
 def verify_liquid_result(result_record: dict, poll_record: dict, ballots: List[dict],
-                         delegations: List[dict], weights: Dict[str, int] | None = None) -> bool:
+                         delegations: List[dict], weights: Dict[str, int] | None = None,
+                         tickets: list | None = None) -> bool:
     """True iff ``result_record`` is the honest liquid result for these inputs (recomputation)."""
     if not isinstance(result_record, dict) or not isinstance(poll_record, dict):
         return False
@@ -272,16 +274,18 @@ def verify_liquid_result(result_record: dict, poll_record: dict, ballots: List[d
         return False
     try:
         expected = liquid_result_record(poll_record, ballots, delegations,
-                                        result_record["authority"], weights)
+                                        result_record["authority"], weights, tickets)
     except (ValueError, KeyError, TypeError):
         return False
     return expected == result_record
 
 
 def audit_liquid_result(result_att: Attestation, poll_record: dict, ballots: List[dict],
-                        delegations: List[dict], weights: Dict[str, int] | None = None) -> bool:
+                        delegations: List[dict], weights: Dict[str, int] | None = None,
+                        tickets: list | None = None) -> bool:
     """Full audit: the liquid result is validly authority-signed AND recomputes from the inputs."""
     return (
         result_att.verify(author_field="authority")
-        and verify_liquid_result(result_att.record, poll_record, ballots, delegations, weights)
+        and verify_liquid_result(result_att.record, poll_record, ballots, delegations, weights,
+                                 tickets)
     )

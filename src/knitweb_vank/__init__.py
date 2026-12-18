@@ -10,7 +10,9 @@ reverse.
 A ballot record carries the **scope nullifier** (the one-person-one-vote dedup key) and the
 voter's **pairwise** address, but **no identity** — the same anti-PII property the anchor
 enforces. The ballot is signed by the holder's pairwise key, so the *content* signature is
-decoupled from the *authorisation* ticket (the receipt-freeness / ZK seam).
+decoupled from the *authorisation* ticket (the receipt-freeness / ZK seam). The signature is
+woven next to the record as an envelope (:mod:`knitweb_vank.signed`), and results count only
+validly signed ballots.
 """
 
 from __future__ import annotations
@@ -67,6 +69,7 @@ from .ranked import (
     verify_ranked_result,
 )
 from .tally import BALLOT_KIND, TALLY_KIND, collect_ballots, tally
+from .signed import envelope, signed_records
 from .registry import (
     Registration,
     RegistrationKind,
@@ -83,6 +86,7 @@ from .apportion import ChargeCollection, collect_charge, quantize_conserving
 
 __all__ = [
     "Ballot", "VbankKnitweb", "tally", "collect_ballots", "BALLOT_KIND", "TALLY_KIND",
+    "envelope", "signed_records",
     "Poll", "VbankPoll", "POLL_KIND", "RESULT_KIND", "verify_result", "audit_result",
     "collect_polls", "poll_status", "is_poll_open",
     "Delegation", "emit_delegation", "collect_delegations", "delegation_map",
@@ -180,6 +184,11 @@ class VbankKnitweb:
     def weave(
         self, ballot: Ballot, ticket: PersonhoodTicket, voter_priv: str, web: Web
     ) -> tuple[str, Attestation]:
-        """Emit a gated ballot and weave it into ``web``; return (cid, attestation)."""
+        """Emit a gated ballot and weave it into ``web``; return (cid, attestation).
+
+        Weaves the bare record (``cid`` is its content id, as before) and its signed envelope,
+        which :func:`collect_ballots` reads back.
+        """
         att = self.emit(ballot, ticket, voter_priv)
+        web.weave(envelope(att))
         return web.weave(att.record), att

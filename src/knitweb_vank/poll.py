@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from knitweb.core import canonical, crypto
 from knitweb.fabric.attest import Attestation, attest
 from knitweb.fabric.web import Web
+from .signed import signed_records
 from .tally import tally
 
 __all__ = ["POLL_KIND", "RESULT_KIND", "Poll", "VbankPoll", "verify_result", "audit_result",
@@ -90,8 +91,13 @@ class VbankPoll:
         return attest(record, self._priv, author_field="authority")
 
     def certify_result(self, poll_record: dict, ballots: list[dict],
-                       weights: dict | None = None) -> Attestation:
+                       weights: dict | None = None, tickets: list | None = None) -> Attestation:
         """Validate ballots against the definition, tally them, and sign the result.
+
+        ``ballots`` are signed envelopes or :class:`Attestation` objects (e.g. from
+        :func:`~knitweb_vank.tally.collect_ballots`); a bare or invalidly signed ballot is not
+        counted. ``tickets`` are the personhood tickets issued for this poll; when given, the poll
+        is ticket-gated (see :mod:`knitweb_vank.signed`).
 
         ``poll_record`` is a ``vbank-poll`` definition this authority signed. Each in-window
         ballot's ``choice`` must be in ``0..options-1``. Raises ``ValueError`` otherwise. The
@@ -101,13 +107,14 @@ class VbankPoll:
         """
         if poll_record.get("authority") != self.authority:
             raise ValueError("only the defining authority may certify this poll's result")
-        record = _result_record(poll_record, ballots, self.authority, weights)
+        record = _result_record(poll_record, ballots, self.authority, weights, tickets)
         return attest(record, self._priv, author_field="authority")
 
     def weave_result(self, poll_record: dict, ballots: list[dict], web: Web,
-                     weights: dict | None = None) -> tuple[str, Attestation]:
+                     weights: dict | None = None,
+                     tickets: list | None = None) -> tuple[str, Attestation]:
         """Certify and weave a result into ``web``; return (cid, attestation)."""
-        att = self.certify_result(poll_record, ballots, weights)
+        att = self.certify_result(poll_record, ballots, weights, tickets)
         return web.weave(att.record), att
 
 
@@ -116,7 +123,7 @@ class VbankPoll:
 # ---------------------------------------------------------------------------
 
 def _result_record(poll_record: dict, ballots: list[dict], authority_addr: str,
-                   weights: dict | None = None) -> dict:
+                   weights: dict | None = None, tickets: list | None = None) -> dict:
     """The deterministic ``vbank-result`` record for (poll, ballots) — pure, unsigned.
 
     Shared by :meth:`VbankPoll.certify_result` (which signs it) and :func:`verify_result`
@@ -136,7 +143,7 @@ def _result_record(poll_record: dict, ballots: list[dict], authority_addr: str,
     # ballot is SKIPPED, never fatal — otherwise one admitted bad ballot would block certification
     # of the whole poll (griefing), since the append-only fabric cannot prevent its emission.
     in_window = []
-    for ballot in ballots:
+    for ballot in signed_records(ballots, tickets):
         cast_at = ballot.get("cast_at")
         if not isinstance(cast_at, int) or isinstance(cast_at, bool):
             continue
@@ -183,7 +190,7 @@ def _result_record(poll_record: dict, ballots: list[dict], authority_addr: str,
 
 
 def verify_result(result_record: dict, poll_record: dict, ballots: list[dict],
-                  weights: dict | None = None) -> bool:
+                  weights: dict | None = None, tickets: list | None = None) -> bool:
     """True iff ``result_record`` is exactly what an honest authority certifies from
     ``poll_record`` + ``ballots`` (and ``weights`` for a weighted poll).
 
@@ -199,18 +206,19 @@ def verify_result(result_record: dict, poll_record: dict, ballots: list[dict],
     if poll_record.get("authority") != result_record.get("authority"):
         return False
     try:
-        expected = _result_record(poll_record, ballots, result_record["authority"], weights)
+        expected = _result_record(poll_record, ballots, result_record["authority"], weights,
+                                  tickets)
     except (ValueError, KeyError, TypeError):
         return False
     return expected == result_record
 
 
 def audit_result(result_att: Attestation, poll_record: dict, ballots: list[dict],
-                 weights: dict | None = None) -> bool:
+                 weights: dict | None = None, tickets: list | None = None) -> bool:
     """Full audit: the result is validly authority-signed AND recomputes from the ballots."""
     return (
         result_att.verify(author_field="authority")
-        and verify_result(result_att.record, poll_record, ballots, weights)
+        and verify_result(result_att.record, poll_record, ballots, weights, tickets)
     )
 
 

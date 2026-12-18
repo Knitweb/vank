@@ -3,7 +3,9 @@
 import pytest
 
 from knitweb.core import crypto
+from knitweb.fabric.attest import attest
 from knitweb_vank import (
+    envelope,
     RANKED_BALLOT_KIND,
     RANKED_RESULT_KIND,
     Poll,
@@ -32,6 +34,13 @@ def _rb(nf: str, ranking, seq: int = 0) -> dict:
         "kind": RANKED_BALLOT_KIND, "scope": SCOPE, "poll_id": POLL, "ranking": list(ranking),
         "actor": "pls1" + nf[:16], "scope_nullifier": nf, "seq": seq, "cast_at": 1,
     }
+
+
+def _signed(record: dict) -> dict:
+    """Sign ``record`` with a test key derived from its nullifier; return the envelope."""
+    priv = crypto.sha256(b"test-voter-key:" + record["scope_nullifier"].encode()).hex()
+    record = dict(record, actor=crypto.address(crypto.public_from_private(priv)))
+    return envelope(attest(record, priv, author_field="actor"))
 
 
 def _total(round_entry) -> int:
@@ -129,7 +138,7 @@ def test_certified_ranked_result():
     authority_priv, _ = crypto.generate_keypair()
     poll = VbankPoll(authority_priv, SCOPE).define(
         Poll(scope=SCOPE, poll_id=POLL, options=3, opens_at=0, closes_at=10))
-    ballots = [_rb(_nf("a"), [0]), _rb(_nf("b"), [0]), _rb(_nf("c"), [1])]
+    ballots = [_signed(_rb(_nf("a"), [0])), _signed(_rb(_nf("b"), [0])), _signed(_rb(_nf("c"), [1]))]
     att = certify_ranked_result(poll.record, ballots, authority_priv)
     assert att.verify(author_field="authority")
     assert att.record["kind"] == RANKED_RESULT_KIND
@@ -145,7 +154,8 @@ def test_certified_ranked_excludes_out_of_window():
     authority_priv, _ = crypto.generate_keypair()
     poll = VbankPoll(authority_priv, SCOPE).define(
         Poll(scope=SCOPE, poll_id=POLL, options=2, opens_at=0, closes_at=10))
-    ballots = [_rb(_nf("a"), [0]), dict(_rb(_nf("b"), [1]), cast_at=999)]  # b out of window
+    ballots = [_signed(_rb(_nf("a"), [0])),
+               _signed(dict(_rb(_nf("b"), [1]), cast_at=999))]  # b out of window
     att = certify_ranked_result(poll.record, ballots, authority_priv)
     assert att.record["voters"] == 1 and att.record["winner"] == 0
 
@@ -155,8 +165,8 @@ def test_ranked_certify_skips_malformed_ballot_not_fatal():
     authority_priv, _ = crypto.generate_keypair()
     poll = VbankPoll(authority_priv, SCOPE).define(
         Poll(scope=SCOPE, poll_id=POLL, options=3, opens_at=0, closes_at=10))
-    good = _rb(_nf("a"), [0])
-    bad = _rb(_nf("b"), [5])   # option 5 out of range -> skipped, not fatal
+    good = _signed(_rb(_nf("a"), [0]))
+    bad = _signed(_rb(_nf("b"), [5]))   # option 5 out of range -> skipped, not fatal
     att = certify_ranked_result(poll.record, [good, bad], authority_priv)
     assert att.record["voters"] == 1 and att.record["winner"] == 0
 
@@ -183,6 +193,7 @@ def test_emit_gated_and_collect_from_web():
     att = emit_ranked_ballot(ballot, ticket, priv)
     assert att.verify(author_field="actor")
     web = Web()
-    web.weave(att.record)
+    web.weave(att.record)                                                   # bare: ignored
+    web.weave(envelope(att))
     web.weave({"kind": "knowledge-item", "scope": SCOPE, "poll_id": POLL})  # noise
     assert len(collect_ranked_ballots(web, SCOPE, POLL)) == 1

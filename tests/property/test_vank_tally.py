@@ -3,8 +3,9 @@
 import pytest
 
 from knitweb.core import canonical, crypto
+from knitweb.fabric.attest import attest
 from knitweb.fabric.web import Web
-from knitweb_vank import BALLOT_KIND, TALLY_KIND, collect_ballots, tally
+from knitweb_vank import BALLOT_KIND, TALLY_KIND, collect_ballots, envelope, tally
 
 SCOPE = "vbank"
 POLL = "p1"
@@ -24,6 +25,13 @@ def _ballot(nullifier: str, choice: int, seq: int = 0, scope: str = SCOPE, poll:
         "scope_nullifier": nullifier,
         "seq": seq,
     }
+
+
+def _signed(record: dict) -> dict:
+    """Sign ``record`` with a test key derived from its nullifier; return the envelope."""
+    priv = crypto.sha256(b"test-voter-key:" + record["scope_nullifier"].encode()).hex()
+    record = dict(record, actor=crypto.address(crypto.public_from_private(priv)))
+    return envelope(attest(record, priv, author_field="actor"))
 
 
 @pytest.mark.property
@@ -91,12 +99,13 @@ def test_wrong_scope_or_poll_rejected():
 @pytest.mark.property
 def test_collect_ballots_from_web_then_tally():
     web = Web()
-    b0, b1 = _ballot(_nf(0), 0), _ballot(_nf(1), 1)
+    b0, b1 = _signed(_ballot(_nf(0), 0)), _signed(_ballot(_nf(1), 1))
     web.weave(b0)
     web.weave(b1)
     web.weave({"kind": "knowledge-item", "scope": SCOPE, "poll_id": POLL})  # noise: not a ballot
-    web.weave(dict(_ballot(_nf(2), 0), poll_id="other-poll"))               # other poll
-    web.weave(dict(_ballot(_nf(3), 1), scope="other-scope"))                # other scope
+    web.weave(_signed(_ballot(_nf(2), 0, poll="other-poll")))               # other poll
+    web.weave(_signed(_ballot(_nf(3), 1, scope="other-scope")))             # other scope
+    web.weave(_ballot(_nf(4), 1))                                           # bare: not signed
 
     collected = collect_ballots(web, SCOPE, POLL)
     assert len(collected) == 2

@@ -7,6 +7,7 @@ from knitweb.fabric.attest import attest
 from knitweb.fabric.web import Web
 from knitweb_vank import (
     BALLOT_KIND,
+    envelope,
     POLL_KIND,
     RESULT_KIND,
     Poll,
@@ -29,12 +30,15 @@ def _nf(i: int) -> str:
 
 
 def _ballot(nullifier: str, choice: int, seq: int = 0, cast_at: int = 1500) -> dict:
-    # default cast_at 1500 is inside the test poll window [1000, 2000)
-    return {
+    # default cast_at 1500 is inside the test poll window [1000, 2000).
+    # Returns a signed envelope; the key is derived from the nullifier, so re-votes share it.
+    priv = crypto.sha256(b"test-voter-key:" + nullifier.encode()).hex()
+    record = {
         "kind": BALLOT_KIND, "scope": SCOPE, "poll_id": POLL_ID, "choice": choice,
-        "actor": "pls1" + nullifier[:16], "scope_nullifier": nullifier, "seq": seq,
-        "cast_at": cast_at,
+        "actor": crypto.address(crypto.public_from_private(priv)), "scope_nullifier": nullifier,
+        "seq": seq, "cast_at": cast_at,
     }
+    return envelope(attest(record, priv, author_field="actor"))
 
 
 def _poll(authority: VbankPoll, options: int = 3, quorum: int = 0):
