@@ -270,7 +270,11 @@ function calcInterest(){
   const rate=0.035;
   const yrs={daily:dur/365,monthly:dur/12,quarterly:dur/4,annual:dur,anniversary:dur/12}[type];
   const interest=amt*rate*yrs;
-  document.getElementById('sav-result').innerHTML=`Projected interest: <strong>€${N(interest)}</strong><br><span style="font-size:.78rem">${(rate*100).toFixed(1)}% p.a. · ${dur} ${type} periode(s)</span>`;
+  const out=document.getElementById('sav-result');
+  const strong=document.createElement('strong');strong.textContent=`€${N(interest)}`;
+  const note=document.createElement('span');note.style.fontSize='.78rem';
+  note.textContent=`${(rate*100).toFixed(1)}% p.a. · ${dur} ${type} periode(s)`;
+  out.replaceChildren('Projected interest: ',strong,document.createElement('br'),note);
 }
 
 /* ---- LOANS ---- */
