@@ -176,9 +176,9 @@ h3{color:#6c63ff;margin-bottom:8px;font-size:13px;font-weight:600}
       <div id="vault_set_ui">
         <label>Nieuw wachtwoord / New password</label>
         <input id="v_pw" type="password" placeholder="Set vault password">
-        <label>Hint (plaintext — zichtbaar / visible)</label>
+        <label>Hint (zichtbaar / visible)</label>
         <input id="v_hint_in" placeholder="Password hint">
-        <div class="hint">Note: values stored with btoa obfuscation + password binding. For production use real AES-GCM (SubtleCrypto).</div>
+        <div class="hint">Vault contents are kept in memory for this tab only and are not written to browser storage. They are cleared when the tab is closed.</div>
         <button onclick="setVaultPw()">Wachtwoord instellen / Set password</button>
       </div>
       <div id="vault_lock_ui" style="display:none">
@@ -198,7 +198,7 @@ h3{color:#6c63ff;margin-bottom:8px;font-size:13px;font-weight:600}
         <label>Waarde / Value</label>
         <input id="v_val" type="password" placeholder="secret value">
         <button onclick="addVaultEntry()">Toevoegen / Add</button>
-        <button class="sec" onclick="exportVault()">Export backup</button>
+        <button class="sec" onclick="exportVault()">Export index (no secrets)</button>
       </div>
     </div>
     <div class="card">
@@ -251,7 +251,40 @@ const LS = {
   get: k => { try { return JSON.parse(localStorage.getItem('fl_' + k)); } catch { return null; } },
   set: (k, v) => localStorage.setItem('fl_' + k, JSON.stringify(v)),
 };
-let vaultUnlocked = false, vaultPw = '';
+
+// Escape text before it is placed in an HTML template.
+const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+// Vault state is kept in memory for this tab only; no vault data is written
+// to browser storage.
+let vaultUnlocked = false, vaultPw = '', vaultSet = false, vaultHint = '', vaultEntries = [];
+let vaultMigrated = false;
+
+// One-time cleanup of vault data that earlier versions kept in localStorage:
+// load it into memory for this session, then remove it from storage.
+(function migrateLegacyVault() {
+  const legacyHash = LS.get('vault_hash');
+  const legacyEntries = LS.get('vault_entries');
+  const legacyHint = LS.get('vault_hint');
+  if (legacyHash) {
+    try {
+      const decode = b => decodeURIComponent(escape(atob(b || '')));
+      const pw = decode(legacyHash).replace(/::fieldledger_v1$/, '');
+      vaultPw = pw; vaultSet = true; vaultHint = legacyHint || '';
+      vaultEntries = (Array.isArray(legacyEntries) ? legacyEntries : []).map(e => {
+        const raw = decode(e.enc);
+        return {
+          id: Number(e.id) || Date.now(), key: String(e.key || ''), kind: String(e.kind || ''),
+          ts: String(e.ts || ''),
+          value: raw.startsWith(pw + '::') ? raw.slice(pw.length + 2) : '',
+        };
+      });
+      vaultMigrated = true;
+    } catch { /* unreadable legacy data is dropped */ }
+  }
+  ['vault_hash', 'vault_hint', 'vault_entries'].forEach(k => localStorage.removeItem('fl_' + k));
+})();
 
 // ── Tab navigation ─────────────────────────────────────────────────────────
 function showTab(i) {
@@ -282,12 +315,12 @@ function renderEntitySummary() {
   const d = document.getElementById('entity_summary');
   if (!e || !e.name) { d.innerHTML = '<em style="color:#8b949e">No entity saved yet.</em>'; return; }
   d.innerHTML = `<table>
-    <tr><td style="color:#8b949e;width:150px">Naam / Name</td><td class="total">${e.name}</td></tr>
-    <tr><td style="color:#8b949e">Type</td><td>${e.type}</td></tr>
-    <tr><td style="color:#8b949e">Jurisdictie</td><td>${e.jur}</td></tr>
-    <tr><td style="color:#8b949e">KvK / Reg nr</td><td>${e.reg}</td></tr>
-    <tr><td style="color:#8b949e">BTW / VAT nr</td><td>${e.vat}</td></tr>
-    <tr><td style="color:#8b949e">Boekjaar start</td><td>Month ${e.fy}</td></tr>
+    <tr><td style="color:#8b949e;width:150px">Naam / Name</td><td class="total">${esc(e.name)}</td></tr>
+    <tr><td style="color:#8b949e">Type</td><td>${esc(e.type)}</td></tr>
+    <tr><td style="color:#8b949e">Jurisdictie</td><td>${esc(e.jur)}</td></tr>
+    <tr><td style="color:#8b949e">KvK / Reg nr</td><td>${esc(e.reg)}</td></tr>
+    <tr><td style="color:#8b949e">BTW / VAT nr</td><td>${esc(e.vat)}</td></tr>
+    <tr><td style="color:#8b949e">Boekjaar start</td><td>Month ${esc(e.fy)}</td></tr>
   </table>`;
   // Pre-fill form fields
   const map = { e_name:'name', e_jur:'jur', e_reg:'reg', e_vat:'vat', e_fy:'fy' };
@@ -399,8 +432,8 @@ function renderEmployees() {
   if (!t) return;
   let h = '<tr><th>Naam</th><th>Jur</th><th>Jaarsalaris</th><th>Pensioen%</th><th></th></tr>';
   for (const e of emps())
-    h += `<tr><td>${e.name}</td><td>${e.jur}</td><td>${fmt(e.salary)}</td><td>${e.pension}%</td>
-          <td><button class="danger" onclick="removeEmployee(${e.id})">✕</button></td></tr>`;
+    h += `<tr><td>${esc(e.name)}</td><td>${esc(e.jur)}</td><td>${fmt(e.salary)}</td><td>${esc(e.pension)}%</td>
+          <td><button class="danger" onclick="removeEmployee(${Number(e.id)})">✕</button></td></tr>`;
   t.innerHTML = h;
 }
 
@@ -427,13 +460,13 @@ function runPayroll() {
     const net = gross - wh - ss - pension;
     html += `<div class="card" style="break-inside:avoid;margin-bottom:12px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-        <h3>${emp.name} — Loonstrook / Payslip</h3>
+        <h3>${esc(emp.name)} — Loonstrook / Payslip</h3>
         <button class="sec no-print" onclick="window.print()">Print</button>
       </div>
-      <div class="hint">${month} · ${emp.jur} · ${emp.type || emp.jur}</div>
+      <div class="hint">${esc(month)} · ${esc(emp.jur)} · ${esc(emp.type || emp.jur)}</div>
       <table>
         <tr><td>Bruto salaris / Gross salary (mnd)</td><td style="text-align:right">${fmt(gross)}</td></tr>
-        <tr><td>Pensioen / Pension (${emp.pension}%)</td><td style="text-align:right">− ${fmt(pension)}</td></tr>
+        <tr><td>Pensioen / Pension (${esc(emp.pension)}%)</td><td style="text-align:right">− ${fmt(pension)}</td></tr>
         <tr><td>Loonheffing / Withholding tax</td><td style="text-align:right">− ${fmt(wh)}</td></tr>
         <tr><td>Sociale lasten / Social security</td><td style="text-align:right">− ${fmt(ss)}</td></tr>
         <tr><th>Netto / Net pay</th><th style="text-align:right;color:#6c63ff">${fmt(net)}</th></tr>
@@ -470,8 +503,8 @@ function renderLedger() {
   if (!jt) return;
   let h = '<tr><th>Datum</th><th>Omschrijving</th><th>Debet</th><th>Credit</th><th>Bedrag</th><th></th></tr>';
   for (const e of entries)
-    h += `<tr><td>${e.date}</td><td>${e.desc}</td><td>${e.deb}</td><td>${e.cred}</td>
-          <td>${fmt(e.amt)}</td><td><button class="danger" onclick="removeEntry(${e.id})">✕</button></td></tr>`;
+    h += `<tr><td>${esc(e.date)}</td><td>${esc(e.desc)}</td><td>${esc(e.deb)}</td><td>${esc(e.cred)}</td>
+          <td>${fmt(e.amt)}</td><td><button class="danger" onclick="removeEntry(${Number(e.id)})">✕</button></td></tr>`;
   jt.innerHTML = h;
   renderTrialBalance(entries);
 }
@@ -487,7 +520,7 @@ function renderTrialBalance(entries) {
   let td = 0, tc = 0;
   let h = '<tr><th>Rekening / Account</th><th>Debet</th><th>Credit</th></tr>';
   for (const [acc, v] of Object.entries(accs)) {
-    h += `<tr><td>${acc}</td><td>${fmt(v.d)}</td><td>${fmt(v.c)}</td></tr>`;
+    h += `<tr><td>${esc(acc)}</td><td>${fmt(v.d)}</td><td>${fmt(v.c)}</td></tr>`;
     td += v.d; tc += v.c;
   }
   h += `<tr><th>Totaal</th><th class="total">${fmt(td)}</th><th class="total">${fmt(tc)}</th></tr>`;
@@ -525,9 +558,8 @@ function setVaultPw() {
   const pw   = document.getElementById('v_pw').value;
   const hint = document.getElementById('v_hint_in').value;
   if (!pw) { alert('Password required / Wachtwoord vereist'); return; }
-  LS.set('vault_hash', btoa(unescape(encodeURIComponent(pw + '::fieldledger_v1'))));
-  LS.set('vault_hint', hint);
-  vaultPw = pw; vaultUnlocked = true;
+  vaultPw = pw; vaultHint = hint; vaultSet = true; vaultUnlocked = true;
+  document.getElementById('v_pw').value = '';
   document.getElementById('vault_set_ui').style.display = 'none';
   document.getElementById('vault_lock_ui').style.display = 'block';
   document.getElementById('vault_entry_ui').style.display = 'block';
@@ -535,17 +567,17 @@ function setVaultPw() {
 }
 
 function unlockVault() {
-  const pw     = document.getElementById('v_unlock_pw').value;
-  const stored = LS.get('vault_hash');
-  if (stored && btoa(unescape(encodeURIComponent(pw + '::fieldledger_v1'))) === stored) {
-    vaultPw = pw; vaultUnlocked = true;
+  const pw = document.getElementById('v_unlock_pw').value;
+  if (vaultSet && pw === vaultPw) {
+    vaultUnlocked = true;
+    document.getElementById('v_unlock_pw').value = '';
     document.getElementById('vault_entry_ui').style.display = 'block';
     renderVault();
   } else { alert('Wrong password / Onjuist wachtwoord'); }
 }
 
 function lockVault() {
-  vaultPw = ''; vaultUnlocked = false;
+  vaultUnlocked = false;
   document.getElementById('vault_entry_ui').style.display = 'none';
   document.getElementById('v_unlock_pw').value = '';
   renderVault();
@@ -556,60 +588,54 @@ function addVaultEntry() {
   const key = document.getElementById('v_key').value.trim();
   const val = document.getElementById('v_val').value;
   if (!key) { alert('Key name required'); return; }
-  const entry = {
-    id:   Date.now(),
+  vaultEntries.push({
+    id:    Date.now(),
     key,
-    kind: document.getElementById('v_kind').value,
-    ts:   new Date().toISOString(),
-    enc:  btoa(unescape(encodeURIComponent(vaultPw + '::' + val))),
-  };
-  const a = LS.get('vault_entries') || [];
-  a.push(entry);
-  LS.set('vault_entries', a);
+    kind:  document.getElementById('v_kind').value,
+    ts:    new Date().toISOString(),
+    value: val,
+  });
   document.getElementById('v_key').value = '';
   document.getElementById('v_val').value = '';
   renderVault();
 }
 
 function removeVaultEntry(id) {
-  LS.set('vault_entries', (LS.get('vault_entries') || []).filter(e => e.id !== id));
+  vaultEntries = vaultEntries.filter(e => e.id !== id);
   renderVault();
 }
 
 function renderVault() {
-  const stored = LS.get('vault_hash');
-  if (stored) {
+  if (vaultSet) {
     document.getElementById('vault_set_ui').style.display = 'none';
     document.getElementById('vault_lock_ui').style.display = 'block';
   }
   if (vaultUnlocked) document.getElementById('vault_entry_ui').style.display = 'block';
 
-  const hint = LS.get('vault_hint');
-  document.getElementById('v_hint_show').textContent = hint ? 'Hint: ' + hint : '';
+  document.getElementById('v_hint_show').textContent = (vaultHint ? 'Hint: ' + vaultHint + ' ' : '') +
+    (vaultMigrated ? 'Vault entries saved by an earlier version were moved out of browser storage into this tab only.' : '');
   document.getElementById('vault_status').innerHTML = vaultUnlocked
     ? '<span class="ok">Unlocked / Ontgrendeld</span>'
     : '<span class="warn">Locked / Vergrendeld</span>';
 
-  const entries = LS.get('vault_entries') || [];
   let h = '<tr><th>Sleutel / Key</th><th>Soort</th><th>Tijdstip</th><th></th></tr>';
-  for (const e of entries) {
+  for (const e of vaultEntries) {
     const reveal = vaultUnlocked
-      ? ` <span style="color:#8b949e;font-size:10px">(${decodeURIComponent(escape(atob(e.enc))).split('::').slice(1).join('::').slice(0,20)}…)</span>`
+      ? ` <span style="color:#8b949e;font-size:10px">(${esc(e.value.slice(0, 20))}…)</span>`
       : '';
-    h += `<tr><td>${e.key}${reveal}</td><td>${e.kind}</td><td>${e.ts.slice(0,16)}</td>
-          <td><button class="danger" onclick="removeVaultEntry(${e.id})">✕</button></td></tr>`;
+    h += `<tr><td>${esc(e.key)}${reveal}</td><td>${esc(e.kind)}</td><td>${esc(e.ts.slice(0, 16))}</td>
+          <td><button class="danger" onclick="removeVaultEntry(${Number(e.id)})">✕</button></td></tr>`;
   }
   document.getElementById('vault_table').innerHTML = h;
 }
 
 function exportVault() {
+  if (!vaultUnlocked) { alert('Unlock vault first'); return; }
   const data = {
-    vault_hash: LS.get('vault_hash'),
-    vault_hint: LS.get('vault_hint'),
-    entries:    LS.get('vault_entries') || [],
-    exported:   new Date().toISOString(),
+    entries:  vaultEntries.map(({ id, key, kind, ts }) => ({ id, key, kind, ts })),
+    exported: new Date().toISOString(),
   };
-  download('fieldledger_vault_backup.json', JSON.stringify(data, null, 2), 'application/json');
+  download('fieldledger_vault_index.json', JSON.stringify(data, null, 2), 'application/json');
 }
 
 // ── Filing ─────────────────────────────────────────────────────────────────
@@ -619,7 +645,7 @@ function initFiling() {
   const e   = LS.get('entity');
   const sel = document.getElementById('f_entity');
   sel.innerHTML = e && e.name
-    ? `<option value="${e.name}">${e.name} (${e.type})</option>`
+    ? `<option value="${esc(e.name)}">${esc(e.name)} (${esc(e.type)})</option>`
     : '<option value="">— no entity saved —</option>';
 }
 
