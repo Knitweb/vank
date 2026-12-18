@@ -176,9 +176,7 @@ h3{color:#6c63ff;margin-bottom:8px;font-size:13px;font-weight:600}
       <div id="vault_set_ui">
         <label>Nieuw wachtwoord / New password</label>
         <input id="v_pw" type="password" placeholder="Set vault password">
-        <label>Hint (zichtbaar / visible)</label>
-        <input id="v_hint_in" placeholder="Password hint">
-        <div class="hint">Vault contents are kept in memory for this tab only and are not written to browser storage. They are cleared when the tab is closed.</div>
+        <div class="hint">Vault entries are encrypted in this browser (AES-GCM, key derived from the password with PBKDF2). The password itself is never stored and cannot be recovered.</div>
         <button onclick="setVaultPw()">Wachtwoord instellen / Set password</button>
       </div>
       <div id="vault_lock_ui" style="display:none">
@@ -198,7 +196,11 @@ h3{color:#6c63ff;margin-bottom:8px;font-size:13px;font-weight:600}
         <label>Waarde / Value</label>
         <input id="v_val" type="password" placeholder="secret value">
         <button onclick="addVaultEntry()">Toevoegen / Add</button>
-        <button class="sec" onclick="exportVault()">Export index (no secrets)</button>
+      </div>
+      <div style="margin-top:8px">
+        <button class="sec" onclick="exportVault()">Export backup (encrypted)</button>
+        <button class="sec" onclick="importVault()">Import backup</button>
+        <input type="file" id="vault_file" accept=".json,application/json" style="display:none" onchange="handleVaultFile(event)">
       </div>
     </div>
     <div class="card">
@@ -256,35 +258,15 @@ const LS = {
 const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
   .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-// Vault state is kept in memory for this tab only; no vault data is written
-// to browser storage.
-let vaultUnlocked = false, vaultPw = '', vaultSet = false, vaultHint = '', vaultEntries = [];
-let vaultMigrated = false;
-
-// One-time cleanup of vault data that earlier versions kept in localStorage:
-// load it into memory for this session, then remove it from storage.
-(function migrateLegacyVault() {
-  const legacyHash = LS.get('vault_hash');
-  const legacyEntries = LS.get('vault_entries');
-  const legacyHint = LS.get('vault_hint');
-  if (legacyHash) {
-    try {
-      const decode = b => decodeURIComponent(escape(atob(b || '')));
-      const pw = decode(legacyHash).replace(/::fieldledger_v1$/, '');
-      vaultPw = pw; vaultSet = true; vaultHint = legacyHint || '';
-      vaultEntries = (Array.isArray(legacyEntries) ? legacyEntries : []).map(e => {
-        const raw = decode(e.enc);
-        return {
-          id: Number(e.id) || Date.now(), key: String(e.key || ''), kind: String(e.kind || ''),
-          ts: String(e.ts || ''),
-          value: raw.startsWith(pw + '::') ? raw.slice(pw.length + 2) : '',
-        };
-      });
-      vaultMigrated = true;
-    } catch { /* unreadable legacy data is dropped */ }
-  }
-  ['vault_hash', 'vault_hint', 'vault_entries'].forEach(k => localStorage.removeItem('fl_' + k));
-})();
+// Vault: entries are encrypted at rest with WebCrypto. A key is derived from
+// the vault password (PBKDF2-SHA256, random 16-byte salt) and every write uses
+// a fresh 12-byte IV with AES-GCM-256. localStorage holds only {v, salt, iv, ct}.
+const VAULT_STORE = 'fl_vault';
+const VAULT_ITERATIONS = 600000;
+const VAULT_AAD = new TextEncoder().encode('fieldledger-vault-v1');
+const LEGACY_VAULT_KEYS = ['fl_vault_hash', 'fl_vault_hint', 'fl_vault_entries'];
+let vaultUnlocked = false, vaultKey = null, vaultSalt = null, vaultEntries = [];
+let vaultWrite = Promise.resolve();
 
 // ── Tab navigation ─────────────────────────────────────────────────────────
 function showTab(i) {
@@ -554,36 +536,127 @@ function exportJSON() {
 }
 
 // ── Vault ──────────────────────────────────────────────────────────────────
-function setVaultPw() {
-  const pw   = document.getElementById('v_pw').value;
-  const hint = document.getElementById('v_hint_in').value;
+const b64enc = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const b64dec = str => Uint8Array.from(atob(str), c => c.charCodeAt(0));
+
+function vaultCryptoReady() {
+  if (window.crypto && crypto.subtle) return true;
+  alert('Vault requires a secure context (https, localhost or a local file).');
+  return false;
+}
+
+function readVaultBlob() {
+  try {
+    const blob = JSON.parse(localStorage.getItem(VAULT_STORE));
+    return blob && blob.v === 1 && blob.salt && blob.iv && blob.ct ? blob : null;
+  } catch { return null; }
+}
+
+function hasLegacyVault() { return localStorage.getItem('fl_vault_hash') !== null; }
+
+async function deriveVaultKey(password, salt) {
+  const base = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations: VAULT_ITERATIONS },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+async function encryptVault(key, salt, entries) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: VAULT_AAD }, key,
+    new TextEncoder().encode(JSON.stringify({ entries })));
+  return { v: 1, salt: b64enc(salt), iv: b64enc(iv), ct: b64enc(ct) };
+}
+
+async function decryptVault(key, blob) {
+  const pt = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: b64dec(blob.iv), additionalData: VAULT_AAD }, key, b64dec(blob.ct));
+  const data = JSON.parse(new TextDecoder().decode(pt));
+  return Array.isArray(data.entries) ? data.entries : [];
+}
+
+// Serialise writes so a slow encrypt can never overwrite a newer one.
+function persistVault() {
+  const key = vaultKey, salt = vaultSalt, entries = vaultEntries.slice();
+  vaultWrite = vaultWrite.catch(() => {}).then(async () => {
+    const blob = await encryptVault(key, salt, entries);
+    localStorage.setItem(VAULT_STORE, JSON.stringify(blob));
+  });
+  return vaultWrite;
+}
+
+// Entries written by earlier versions of this page (password-bound base64).
+function readLegacyVault(password) {
+  const decode = b => decodeURIComponent(escape(atob(b || '')));
+  const hash = LS.get('vault_hash');
+  if (!hash || btoa(unescape(encodeURIComponent(password + '::fieldledger_v1'))) !== hash) return null;
+  const legacy = LS.get('vault_entries');
+  return (Array.isArray(legacy) ? legacy : []).map(e => {
+    const raw = decode(e.enc);
+    return {
+      id: Number(e.id) || Date.now(), key: String(e.key || ''), kind: String(e.kind || ''),
+      ts: String(e.ts || ''),
+      value: raw.startsWith(password + '::') ? raw.slice(password.length + 2) : '',
+    };
+  });
+}
+
+async function setVaultPw() {
+  if (!vaultCryptoReady()) return;
+  if (readVaultBlob() || hasLegacyVault()) { alert('A vault already exists; unlock it instead.'); return; }
+  const pw = document.getElementById('v_pw').value;
   if (!pw) { alert('Password required / Wachtwoord vereist'); return; }
-  vaultPw = pw; vaultHint = hint; vaultSet = true; vaultUnlocked = true;
+  vaultSalt = crypto.getRandomValues(new Uint8Array(16));
+  vaultKey = await deriveVaultKey(pw, vaultSalt);
+  vaultEntries = [];
+  await persistVault();
+  vaultUnlocked = true;
   document.getElementById('v_pw').value = '';
-  document.getElementById('vault_set_ui').style.display = 'none';
-  document.getElementById('vault_lock_ui').style.display = 'block';
-  document.getElementById('vault_entry_ui').style.display = 'block';
   renderVault();
 }
 
-function unlockVault() {
-  const pw = document.getElementById('v_unlock_pw').value;
-  if (vaultSet && pw === vaultPw) {
+async function unlockVault() {
+  if (!vaultCryptoReady()) return;
+  const pwEl = document.getElementById('v_unlock_pw');
+  const pw = pwEl.value;
+  const blob = readVaultBlob();
+  try {
+    if (blob) {
+      const salt = b64dec(blob.salt);
+      const key = await deriveVaultKey(pw, salt);
+      vaultEntries = await decryptVault(key, blob);
+      vaultKey = key; vaultSalt = salt;
+    } else {
+      const legacy = readLegacyVault(pw);
+      if (!legacy) throw new Error('wrong password');
+      // Upgrade: encrypt the legacy entries, confirm the stored copy decrypts,
+      // and only then remove the old keys.
+      vaultSalt = crypto.getRandomValues(new Uint8Array(16));
+      vaultKey = await deriveVaultKey(pw, vaultSalt);
+      vaultEntries = legacy;
+      await persistVault();
+      const check = await decryptVault(vaultKey, readVaultBlob());
+      if (check.length !== legacy.length) throw new Error('upgrade check failed');
+      LEGACY_VAULT_KEYS.forEach(k => localStorage.removeItem(k));
+    }
     vaultUnlocked = true;
-    document.getElementById('v_unlock_pw').value = '';
-    document.getElementById('vault_entry_ui').style.display = 'block';
+    pwEl.value = '';
     renderVault();
-  } else { alert('Wrong password / Onjuist wachtwoord'); }
+  } catch {
+    vaultKey = null; vaultSalt = null; vaultEntries = [];
+    alert('Wrong password / Onjuist wachtwoord');
+  }
 }
 
 function lockVault() {
-  vaultUnlocked = false;
-  document.getElementById('vault_entry_ui').style.display = 'none';
+  vaultUnlocked = false; vaultKey = null; vaultSalt = null; vaultEntries = [];
   document.getElementById('v_unlock_pw').value = '';
   renderVault();
 }
 
-function addVaultEntry() {
+async function addVaultEntry() {
   if (!vaultUnlocked) { alert('Unlock vault first'); return; }
   const key = document.getElementById('v_key').value.trim();
   const val = document.getElementById('v_val').value;
@@ -595,47 +668,70 @@ function addVaultEntry() {
     ts:    new Date().toISOString(),
     value: val,
   });
+  await persistVault();
   document.getElementById('v_key').value = '';
   document.getElementById('v_val').value = '';
   renderVault();
 }
 
-function removeVaultEntry(id) {
+async function removeVaultEntry(id) {
+  if (!vaultUnlocked) return;
   vaultEntries = vaultEntries.filter(e => e.id !== id);
+  await persistVault();
   renderVault();
 }
 
 function renderVault() {
-  if (vaultSet) {
-    document.getElementById('vault_set_ui').style.display = 'none';
-    document.getElementById('vault_lock_ui').style.display = 'block';
-  }
-  if (vaultUnlocked) document.getElementById('vault_entry_ui').style.display = 'block';
+  const exists = !!readVaultBlob() || hasLegacyVault();
+  document.getElementById('vault_set_ui').style.display = exists ? 'none' : 'block';
+  document.getElementById('vault_lock_ui').style.display = exists ? 'block' : 'none';
+  document.getElementById('vault_entry_ui').style.display = vaultUnlocked ? 'block' : 'none';
 
-  document.getElementById('v_hint_show').textContent = (vaultHint ? 'Hint: ' + vaultHint + ' ' : '') +
-    (vaultMigrated ? 'Vault entries saved by an earlier version were moved out of browser storage into this tab only.' : '');
+  document.getElementById('v_hint_show').textContent = !vaultUnlocked && !readVaultBlob() && hasLegacyVault()
+    ? 'This vault was saved by an earlier version. Unlock it once to upgrade it to encrypted storage.'
+    : '';
   document.getElementById('vault_status').innerHTML = vaultUnlocked
     ? '<span class="ok">Unlocked / Ontgrendeld</span>'
     : '<span class="warn">Locked / Vergrendeld</span>';
 
   let h = '<tr><th>Sleutel / Key</th><th>Soort</th><th>Tijdstip</th><th></th></tr>';
-  for (const e of vaultEntries) {
-    const reveal = vaultUnlocked
-      ? ` <span style="color:#8b949e;font-size:10px">(${esc(e.value.slice(0, 20))}…)</span>`
-      : '';
-    h += `<tr><td>${esc(e.key)}${reveal}</td><td>${esc(e.kind)}</td><td>${esc(e.ts.slice(0, 16))}</td>
+  for (const e of vaultUnlocked ? vaultEntries : []) {
+    const reveal = ` <span style="color:#8b949e;font-size:10px">(${esc(String(e.value || '').slice(0, 20))}…)</span>`;
+    h += `<tr><td>${esc(e.key)}${reveal}</td><td>${esc(e.kind)}</td><td>${esc(String(e.ts || '').slice(0, 16))}</td>
           <td><button class="danger" onclick="removeVaultEntry(${Number(e.id)})">✕</button></td></tr>`;
   }
   document.getElementById('vault_table').innerHTML = h;
 }
 
-function exportVault() {
-  if (!vaultUnlocked) { alert('Unlock vault first'); return; }
-  const data = {
-    entries:  vaultEntries.map(({ id, key, kind, ts }) => ({ id, key, kind, ts })),
-    exported: new Date().toISOString(),
+async function exportVault() {
+  await vaultWrite.catch(() => {});
+  const blob = readVaultBlob();
+  if (!blob) {
+    alert(hasLegacyVault() ? 'Unlock the vault once to upgrade it before exporting.' : 'No vault to export.');
+    return;
+  }
+  const data = { format: 'fieldledger-vault', ...blob, exported: new Date().toISOString() };
+  download('fieldledger_vault_backup.json', JSON.stringify(data, null, 2), 'application/json');
+}
+
+function importVault() { document.getElementById('vault_file').click(); }
+
+function handleVaultFile(evt) {
+  const file = evt.target.files[0];
+  evt.target.value = '';
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = ev => {
+    let data;
+    try { data = JSON.parse(ev.target.result); } catch { data = null; }
+    const ok = data && data.v === 1 && ['salt', 'iv', 'ct'].every(k => typeof data[k] === 'string');
+    if (!ok) { alert('Not a FieldLedger vault backup.'); return; }
+    if (readVaultBlob() && !confirm('Replace the current vault with this backup?')) return;
+    localStorage.setItem(VAULT_STORE, JSON.stringify({ v: 1, salt: data.salt, iv: data.iv, ct: data.ct }));
+    lockVault();
+    alert('Backup restored. Unlock it with the password it was created with.');
   };
-  download('fieldledger_vault_index.json', JSON.stringify(data, null, 2), 'application/json');
+  reader.readAsText(file);
 }
 
 // ── Filing ─────────────────────────────────────────────────────────────────
