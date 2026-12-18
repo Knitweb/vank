@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vank import cli
@@ -235,7 +235,70 @@ def test_grant_sign_wrong_passphrase_and_wrong_key_type(tmp_path, monkeypatch):
     monkeypatch.setattr(cli.getpass, "getpass", lambda _p: "right")
     with pytest.raises(SystemExit) as exc:
         cli.main(_sign_args(p256, producer, tmp_path / "g.json"))
-    assert exc.value.code == "error: the key is not an Ed25519 private key"
+    assert exc.value.code.startswith("error: the key is an ECDSA key (secp256r1), not an Ed25519")
+
+
+# OpenSSH key files, as written by `ssh-keygen -t ed25519` (bcrypt KDF when encrypted).
+def _write_openssh_key(path, key, passphrase=None):
+    encryption = (serialization.BestAvailableEncryption(passphrase) if passphrase
+                  else serialization.NoEncryption())
+    path.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                                       serialization.PrivateFormat.OpenSSH, encryption))
+    return path
+
+
+def test_grant_sign_accepts_an_encrypted_openssh_key(tmp_path, monkeypatch, capsys):
+    key = Ed25519PrivateKey.generate()
+    passphrase = "synthetic ssh passphrase"
+    key_path = _write_openssh_key(tmp_path / "root_ed25519", key, passphrase.encode())
+    assert key_path.read_bytes().startswith(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+    prompts = []
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: prompts.append(prompt) or passphrase)
+
+    node = MintNode(generate_keypair(), trusted_authorities=[_authority_did(key)])
+    out = tmp_path / "grant.json"
+    cli.main(_sign_args(key_path, node.producer_public_key, out))
+    printed = capsys.readouterr()
+    assert prompts == [f"passphrase for {key_path}: "]
+    assert passphrase not in printed.out + printed.err + out.read_text()
+    assert json.loads(printed.out)["authority"] == _authority_did(key)
+
+    node.install_grant(MintGrant.from_dict(json.loads(out.read_text())))
+    node.measure(material="vanadium", batch_id="B1", mass_kg="10", grade_ppm=500000,
+                 assay_id="A1")
+    assert node.audit()["ok"]
+
+
+def test_grant_sign_openssh_key_rules_match_pem(tmp_path, monkeypatch):
+    producer = generate_keypair().public_key
+    plain = _write_openssh_key(tmp_path / "plain_ed25519", Ed25519PrivateKey.generate())
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _p: pytest.fail("no prompt expected"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(_sign_args(plain, producer, tmp_path / "g.json"))
+    assert "not encrypted" in str(exc.value.code) and "--insecure-unencrypted" in str(exc.value.code)
+    assert not (tmp_path / "g.json").exists()
+    cli.main(_sign_args(plain, producer, tmp_path / "g.json", "--insecure-unencrypted"))
+    assert MintGrant.from_dict(json.loads((tmp_path / "g.json").read_text())).verify()
+
+    encrypted = _write_openssh_key(tmp_path / "enc_ed25519", Ed25519PrivateKey.generate(), b"right")
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _p: "wrong")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(_sign_args(encrypted, producer, tmp_path / "w.json"))
+    assert exc.value.code == "error: cannot decrypt the key file (wrong passphrase?)"
+
+
+@pytest.mark.parametrize("make_key, kind", [
+    (lambda: ec.generate_private_key(ec.SECP256R1()), "an ECDSA key (secp256r1)"),
+    (lambda: rsa.generate_private_key(public_exponent=65537, key_size=2048), "an RSA key"),
+])
+def test_grant_sign_refuses_a_non_ed25519_openssh_key(tmp_path, monkeypatch, make_key, kind):
+    key_path = _write_openssh_key(tmp_path / "other_key", make_key(), b"pw")
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _p: "pw")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(_sign_args(key_path, generate_keypair().public_key, tmp_path / "g.json"))
+    assert exc.value.code == (f"error: the key is {kind}, not an Ed25519 private key; "
+                              "vank grant sign needs an Ed25519 key (for example ssh-keygen -t ed25519)")
+    assert not (tmp_path / "g.json").exists()
 
 
 def test_grant_sign_rejects_a_malformed_producer_key(tmp_path, monkeypatch):

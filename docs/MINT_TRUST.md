@@ -127,11 +127,19 @@ passphrase for root-key.pem:
 }}
 ```
 
-- The key file is an encrypted PEM (PKCS#8), for example from
-  `openssl genpkey -algorithm ed25519 -aes-256-cbc -out root-key.pem`. The passphrase is
-  read with `getpass`: it is not echoed, not stored and not logged.
-- An unencrypted key file is refused unless `--insecure-unencrypted` is given. Use that
-  flag only for test keys.
+- The key file is an encrypted Ed25519 key in one of two formats:
+  - PEM (PKCS#8), for example from
+    `openssl genpkey -algorithm ed25519 -aes-256-cbc -out root-key.pem`;
+  - OpenSSH (`-----BEGIN OPENSSH PRIVATE KEY-----`), for example from
+    `ssh-keygen -t ed25519 -f root-key`. This is the simplest route on macOS, where the
+    system `openssl` (LibreSSL) has no Ed25519. Decrypting it uses the `bcrypt` package,
+    which is a dependency of vank.
+
+  The passphrase is read with `getpass`: it is not echoed, not stored and not logged.
+- An unencrypted key file, in either format, is refused unless `--insecure-unencrypted` is
+  given. Use that flag only for test keys.
+- Any key type other than Ed25519 (RSA, ECDSA, ...) is refused with
+  `the key is <type>, not an Ed25519 private key`.
 - `--producer` is the node's producer public key (base64), as shown by `vank audit` on
   the node. `--ug-per-token`, `--grade-ppm-max` and `--expires-at` (Unix time) are
   optional, as for `vank register`.

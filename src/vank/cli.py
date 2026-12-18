@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import dsa, ec, ed448, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from vank.core import (
@@ -167,30 +169,62 @@ def cmd_authorities(args: argparse.Namespace) -> None:
     print(f"{sum(entry.counts for entry in entries)} trusted mint authority(ies) configured")
 
 
+_OPENSSH_HEADER = b"-----BEGIN OPENSSH PRIVATE KEY-----"
+
+
+def _key_kind(key: object) -> str:
+    if isinstance(key, rsa.RSAPrivateKey):
+        return "an RSA key"
+    if isinstance(key, ec.EllipticCurvePrivateKey):
+        return f"an ECDSA key ({key.curve.name})"
+    if isinstance(key, dsa.DSAPrivateKey):
+        return "a DSA key"
+    if isinstance(key, ed448.Ed448PrivateKey):
+        return "an Ed448 key"
+    return f"a {type(key).__name__}"
+
+
 def _load_authority_key(path: str, allow_unencrypted: bool) -> Ed25519PrivateKey:
-    """Load an Ed25519 private key from PEM; an encrypted key asks for its passphrase."""
+    """Load an Ed25519 private key from a PEM (PKCS#8) or OpenSSH key file.
+
+    An encrypted key asks for its passphrase; the passphrase is read without echo and is
+    never printed or stored.
+    """
     data = Path(path).read_bytes()
+    openssh = data.lstrip().startswith(_OPENSSH_HEADER)
+    load = serialization.load_ssh_private_key if openssh else serialization.load_pem_private_key
     try:
-        key = serialization.load_pem_private_key(data, password=None)
+        key = load(data, password=None)
     except TypeError:
-        # Encrypted. The passphrase is read without echo and is never printed or stored.
         passphrase = getpass.getpass(f"passphrase for {path}: ").encode("utf-8")
         try:
-            key = serialization.load_pem_private_key(data, password=passphrase)
+            key = load(data, password=passphrase)
         except ValueError:
             raise ValueError("cannot decrypt the key file (wrong passphrase?)") from None
+        except UnsupportedAlgorithm:
+            raise ValueError(
+                "cannot decrypt an OpenSSH key without the bcrypt package (pip install bcrypt)"
+            ) from None
         finally:
             del passphrase
+    except UnsupportedAlgorithm:
+        raise ValueError(
+            "unsupported key type; vank grant sign needs an Ed25519 key "
+            "(for example ssh-keygen -t ed25519)"
+        ) from None
     except ValueError:
-        raise ValueError("cannot read the key file as a PEM private key") from None
+        raise ValueError("cannot read the key file as a PEM or OpenSSH private key") from None
     else:
         if not allow_unencrypted:
             raise ValueError(
-                "the key file is not encrypted; use an encrypted PEM, or pass "
-                "--insecure-unencrypted for a test key"
+                "the key file is not encrypted; use an encrypted key file (PEM or OpenSSH), "
+                "or pass --insecure-unencrypted for a test key"
             )
     if not isinstance(key, Ed25519PrivateKey):
-        raise ValueError("the key is not an Ed25519 private key")
+        raise ValueError(
+            f"the key is {_key_kind(key)}, not an Ed25519 private key; "
+            "vank grant sign needs an Ed25519 key (for example ssh-keygen -t ed25519)"
+        )
     return key
 
 
@@ -291,10 +325,11 @@ def build_parser() -> argparse.ArgumentParser:
     grant_p = sub.add_parser("grant", help="mint grants issued by an authority key")
     grant_sub = grant_p.add_subparsers(dest="grant_command", required=True)
     sign = grant_sub.add_parser(
-        "sign", help="sign a mint grant for a producer with an Ed25519 authority key (PEM)"
+        "sign", help="sign a mint grant for a producer with an Ed25519 authority key"
     )
     sign.add_argument("--key", required=True,
-                      help="authority private key, encrypted PEM (asks for the passphrase)")
+                      help="authority private key: encrypted PEM (PKCS#8) or OpenSSH "
+                           "(ssh-keygen -t ed25519); asks for the passphrase")
     sign.add_argument("--producer", required=True,
                       help="producer public key (base64), as shown by `vank audit` on the node")
     sign.add_argument("--kvk", required=True)

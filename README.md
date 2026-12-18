@@ -55,8 +55,8 @@ export VANK_TRUSTED_AUTHORITIES="did:key:z6Mk..."   # your network's authority
 python -m vank authorities                          # list and validate
 ```
 
-The authority signs a grant for a node with `vank grant sign` (encrypted PEM key); the
-node installs it with `vank install-grant grant.json`.
+The authority signs a grant for a node with `vank grant sign` (encrypted Ed25519 key, PEM or
+OpenSSH); the node installs it with `vank install-grant grant.json`.
 
 Headless:
 
