@@ -11,6 +11,25 @@ from vank.core import DEFAULT_GRADE_PPM_MAX, DEFAULT_UG_PER_TOKEN, VankState, lo
 _STATIC_DIR = Path(__file__).parent / "static"
 
 
+def _refusal(handler: BaseHTTPRequestHandler) -> tuple[str, int] | None:
+    """Why a state-changing request is refused, or None if it may proceed.
+
+    POSTs must carry ``Content-Type: application/json`` and, when the client
+    sends an ``Origin``, it must be this server's own address (the GUI it
+    serves). Origins are derived from the bound address, never from ``Host``.
+    """
+    ctype = handler.headers.get("Content-Type", "")
+    if ctype.split(";", 1)[0].strip().lower() != "application/json":
+        return "Content-Type must be application/json", 415
+    origin = handler.headers.get("Origin")
+    if origin is not None:
+        host, port = handler.server.server_address[:2]
+        allowed = {f"http://{name}:{port}" for name in (host, "127.0.0.1", "localhost")}
+        if origin not in allowed:
+            return "cross-origin request refused", 403
+    return None
+
+
 def _read_body(handler: BaseHTTPRequestHandler) -> dict:
     length = int(handler.headers.get("Content-Length", "0"))
     if length <= 0:
@@ -24,6 +43,8 @@ def _json(handler: BaseHTTPRequestHandler, payload: dict, status: int = 200) -> 
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Cache-Control", "no-store")
+    if getattr(handler, "close_connection", False):
+        handler.send_header("Connection", "close")
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -89,6 +110,11 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         assert _app is not None
         path = urlparse(self.path).path
+        refusal = _refusal(self)
+        if refusal is not None:
+            # The body is left unread, so do not reuse this keep-alive connection.
+            self.close_connection = True
+            return _error(self, *refusal)
         try:
             body = _read_body(self)
             if path == "/api/register":
