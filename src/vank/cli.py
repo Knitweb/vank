@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,12 @@ from vank.core import (
     save_state,
 )
 from vank.server import serve
+from vank.trust import (
+    ENV_VAR,
+    MINT_CLOSED_MESSAGE,
+    TrustConfigError,
+    resolve_trusted_authorities,
+)
 
 
 def _load(args: argparse.Namespace):
@@ -25,6 +32,13 @@ def _print(data: Any) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
+    try:
+        count = len(resolve_trusted_authorities())
+    except TrustConfigError as exc:
+        raise SystemExit(f"invalid {ENV_VAR}: {exc}") from None
+    # One line, count only: never log key material.
+    suffix = f" ({MINT_CLOSED_MESSAGE})" if count == 0 else ""
+    print(f"Vank Mint Node: {count} trusted mint authority(ies) configured{suffix}")
     serve(
         host=args.host,
         port=args.port,
@@ -95,6 +109,25 @@ def cmd_audit(args: argparse.Namespace) -> None:
     _print(state.node.audit())
 
 
+def cmd_authorities(args: argparse.Namespace) -> None:
+    """List and validate the trusted mint authorities; exit non-zero if the mint is closed."""
+    entries = [e.strip() for e in os.environ.get(ENV_VAR, "").split(",") if e.strip()]
+    if not entries:
+        raise SystemExit(MINT_CLOSED_MESSAGE)
+    print(f"{ENV_VAR}: {len(entries)} entry(ies)")
+    invalid = 0
+    for entry in entries:
+        try:
+            resolve_trusted_authorities([entry])
+        except TrustConfigError as exc:
+            invalid += 1
+            print(f"  INVALID  {entry}  {exc}")
+        else:
+            print(f"  ok       {entry}  (Ed25519)")
+    if invalid:
+        raise SystemExit(f"{invalid} invalid trusted authority entry(ies); fix {ENV_VAR}")
+
+
 def cmd_export(args: argparse.Namespace) -> None:
     state = _load(args)
     report = state.node.export_report()
@@ -151,6 +184,11 @@ def build_parser() -> argparse.ArgumentParser:
     audit = sub.add_parser("audit", help="verify grant, events and token math")
     audit.set_defaults(func=cmd_audit)
 
+    authorities = sub.add_parser(
+        "authorities", help=f"list and validate the trusted mint authorities ({ENV_VAR})"
+    )
+    authorities.set_defaults(func=cmd_authorities)
+
     export = sub.add_parser("export", help="write a vank.report.v1 bundle")
     export.add_argument("output")
     export.set_defaults(func=cmd_export)
@@ -161,4 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        args.func(args)
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None

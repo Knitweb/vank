@@ -1,7 +1,9 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from vank.core import (
     MintAuthority,
@@ -13,13 +15,19 @@ from vank.core import (
     verify_report,
 )
 from vank.crypto import generate_keypair, verify_payload
+from vank.trust import ENV_VAR, did_key_from_public_key
+
+
+def _trusting(authority):
+    return [did_key_from_public_key(authority.keypair.public_key)]
 
 
 class VankMintNodeTest(unittest.TestCase):
     def make_registered_node(self):
+        authority = MintAuthority(generate_keypair())
         state = VankState(
-            node=MintNode(generate_keypair()),
-            authority=MintAuthority(generate_keypair()),
+            node=MintNode(generate_keypair(), trusted_authorities=_trusting(authority)),
+            authority=authority,
         )
         state.node.register(
             state.authority,
@@ -121,7 +129,7 @@ class VankMintNodeTest(unittest.TestCase):
             grade_ppm=10_000,
             assay_id="XRF-2026-0421",
         )
-        result = verify_report(state.node.export_report())
+        result = verify_report(state.node.export_report(), _trusting(state.authority))
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["balance"], 10_000)
 
@@ -134,7 +142,8 @@ class VankMintNodeTest(unittest.TestCase):
             grade_ppm=10_000,
             assay_id="XRF-2026-0421",
         )
-        with tempfile.TemporaryDirectory() as td:
+        trusted = {ENV_VAR: _trusting(state.authority)[0]}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, trusted):
             path = Path(td) / "state.json"
             save_state(state, path)
             restored = load_state(path)
@@ -145,7 +154,7 @@ class VankMintNodeTest(unittest.TestCase):
         demo = self.make_registered_node()
         grant_json = demo.node.grant.to_dict()
         state = VankState(
-            node=MintNode(demo.node.producer_keypair),
+            node=MintNode(demo.node.producer_keypair, trusted_authorities=_trusting(demo.authority)),
             authority=None,
         )
         state.node.install_grant(MintGrant.from_dict(json.loads(json.dumps(grant_json))))

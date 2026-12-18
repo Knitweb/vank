@@ -11,6 +11,7 @@ import os
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,12 @@ from vank.crypto import (
     generate_keypair,
     sign_payload,
     verify_payload,
+)
+from vank.trust import (
+    MINT_CLOSED_MESSAGE,
+    TrustConfigError,
+    is_trusted,
+    resolve_trusted_authorities,
 )
 
 __all__ = [
@@ -263,18 +270,34 @@ class MintNode:
         *,
         grant: MintGrant | None = None,
         events: list[MintEvent] | None = None,
+        trusted_authorities: Iterable[str] | str | None = None,
     ) -> None:
         self.producer_keypair = producer_keypair
         self.grant = grant
         self.events = events or []
+        # did:key entries of the authorities whose grants this node accepts. None reads
+        # VANK_TRUSTED_AUTHORITIES; an empty list keeps the mint closed.
+        self.trusted_authorities = trusted_authorities
 
     @property
     def producer_public_key(self) -> str:
         return self.producer_keypair.public_key
 
+    def untrusted_reason(self, grant: MintGrant) -> str | None:
+        """Why ``grant``'s authority is not trusted, or None when it is."""
+        trusted = resolve_trusted_authorities(self.trusted_authorities)
+        if not trusted:
+            return MINT_CLOSED_MESSAGE
+        if not is_trusted(grant.authority_public_key, trusted):
+            return "grant authority is not a trusted authority"
+        return None
+
     def install_grant(self, grant: MintGrant) -> None:
         if grant.producer_public_key != self.producer_public_key:
             raise ValueError("grant producer key does not match this node")
+        reason = self.untrusted_reason(grant)
+        if reason:
+            raise ValueError(reason)
         if not grant.verify():
             raise ValueError("grant signature is invalid")
         self.grant = grant
@@ -317,6 +340,8 @@ class MintNode:
         key = unit_key(self.producer_public_key, material, batch_id)
         if any(e.unit_key == key and e.event_type == "assay_mint" for e in self.events):
             raise ValueError("unit_key already minted for this producer/material/batch")
+        if any(e.assay_id == assay_id.strip() and e.event_type == "assay_mint" for e in self.events):
+            raise ValueError("assay_id already used for a mint")
         mass_g = mass_kg_to_g(mass_kg)
         event = self._signed_event(
             grant=grant,
@@ -386,28 +411,43 @@ class MintNode:
 
     def audit(self) -> dict[str, Any]:
         errors: list[str] = []
-        if self.grant is None:
+        grant = self.grant
+        if grant is None:
             errors.append("missing mint grant")
-        elif not self.grant.verify():
-            errors.append("invalid mint grant signature")
+        else:
+            try:
+                reason = self.untrusted_reason(grant)
+            except TrustConfigError as exc:
+                reason = f"invalid trusted authority configuration: {exc}"
+            if reason:
+                errors.append(reason)
+            if not grant.verify():
+                errors.append("invalid mint grant signature")
         seen_mints: set[str] = set()
+        seen_assays: set[str] = set()
         running_units: dict[str, int] = {}
         for idx, event in enumerate(self.events):
             prefix = f"event[{idx}]"
             if not event.verify():
                 errors.append(f"{prefix}: invalid signature or event_id")
-            if self.grant and event.grant_id != self.grant.grant_id:
+            if grant and event.grant_id != grant.grant_id:
                 errors.append(f"{prefix}: grant_id mismatch")
             if event.contained_ug != event.mass_g * event.grade_ppm:
                 errors.append(f"{prefix}: contained_ug mismatch")
-            if self.grant:
-                expected_tokens = event.contained_ug // self.grant.ug_per_token
+            if grant:
+                errors.extend(f"{prefix}: {e}" for e in _grant_rule_errors(grant, event))
+                expected_tokens = event.contained_ug // grant.ug_per_token
                 if event.event_type == "assay_mint":
                     if event.tokens_delta != expected_tokens:
                         errors.append(f"{prefix}: mint token math mismatch")
+                    if event.tokens_delta <= 0:
+                        errors.append(f"{prefix}: mint must be positive")
                     if event.unit_key in seen_mints:
                         errors.append(f"{prefix}: duplicate unit mint")
+                    if event.assay_id in seen_assays:
+                        errors.append(f"{prefix}: duplicate assay_id")
                     seen_mints.add(event.unit_key)
+                    seen_assays.add(event.assay_id)
                     running_units[event.unit_key] = event.tokens_delta
                 elif event.event_type == "re_assay_burn":
                     previous = running_units.get(event.unit_key)
@@ -444,6 +484,9 @@ class MintNode:
             raise ValueError("node has no mint grant")
         if self.grant.producer_public_key != self.producer_public_key:
             raise ValueError("grant producer key does not match this node")
+        reason = self.untrusted_reason(self.grant)
+        if reason:
+            raise ValueError(reason)
         if not self.grant.verify():
             raise ValueError("grant signature is invalid or expired")
         material_clean = material.lower().strip()
@@ -488,6 +531,26 @@ class MintNode:
         event_id = content_hash(event.payload())
         signature = sign_payload(self.producer_keypair.private_key, event.payload())
         return MintEvent(**{**event.__dict__, "event_id": event_id, "signature": signature})
+
+
+def _grant_rule_errors(grant: MintGrant, event: MintEvent) -> list[str]:
+    """The grant rules ``measure``/``revalue`` enforce, re-checked on a stored event."""
+    errors: list[str] = []
+    if event.producer_public_key != grant.producer_public_key:
+        errors.append("producer does not match the grant")
+    if event.material not in grant.materials:
+        errors.append("material is not covered by the grant")
+    if event.mass_g <= 0:
+        errors.append("mass_g must be positive")
+    if not 0 < event.grade_ppm <= grant.grade_ppm_max:
+        errors.append("grade_ppm outside the grant range")
+    if event.unit_key != unit_key(event.producer_public_key, event.material, event.batch_id):
+        errors.append("unit_key mismatch")
+    if event.created_at < grant.issued_at or (
+        grant.expires_at is not None and event.created_at > grant.expires_at
+    ):
+        errors.append("created_at outside the grant validity")
+    return errors
 
 
 @dataclass
@@ -551,7 +614,15 @@ def save_state(state: VankState, path: str | os.PathLike[str] | None = None) -> 
     return state_path
 
 
-def verify_report(report: dict[str, Any]) -> dict[str, Any]:
+def verify_report(
+    report: dict[str, Any],
+    trusted_authorities: Iterable[str] | str | None = None,
+) -> dict[str, Any]:
+    """Verify a ``vank.report.v1`` bundle against the trusted mint authorities.
+
+    ``trusted_authorities`` lists accepted authority ``did:key`` values; ``None`` reads
+    ``VANK_TRUSTED_AUTHORITIES``. With no trusted authority, every report is rejected.
+    """
     if report.get("type") != "vank.report.v1":
         return {"ok": False, "errors": ["invalid report type"]}
     errors: list[str] = []
@@ -566,6 +637,7 @@ def verify_report(report: dict[str, Any]) -> dict[str, Any]:
         producer,
         grant=grant,
         events=[MintEvent.from_dict(e) for e in report.get("events", [])],
+        trusted_authorities=trusted_authorities,
     )
     audit = node.audit()
     errors.extend(audit["errors"])

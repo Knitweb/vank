@@ -46,6 +46,15 @@ python -m vank serve
 # open http://127.0.0.1:8799/
 ```
 
+The mint only accepts grants from trusted authorities, set as Ed25519 `did:key`
+values (see [docs/MINT_TRUST.md](docs/MINT_TRUST.md)). Without one, the mint stays
+closed:
+
+```bash
+export VANK_TRUSTED_AUTHORITIES="did:key:z6Mk..."   # your network's authority
+python -m vank authorities                          # list and validate
+```
+
 Headless:
 
 ```bash
@@ -76,6 +85,7 @@ contained material. Re-assays can only reduce value; the node burns the delta.
 Production notes:
 
 - Use `--no-demo-authority` and install an out-of-band grant for real networks.
+- Set `VANK_TRUSTED_AUTHORITIES`; an empty list keeps the mint closed.
 - Keep the state file secret; it contains private keys.
 - Cross-producer duplicate detection belongs in the shared registry/fabric layer.
 - Commodity-token legal scope needs explicit review before scale-up.
@@ -110,6 +120,7 @@ src/
   vank/            standalone DAO + Scrum Poker
     crypto.py      Ed25519 keys, signing, content-address helpers
     core.py        authority, grant, signed events, mint node, integer token math
+    trust.py       trusted mint authorities (did:key), fail-closed configuration
     server.py      stdlib HTTP server for mint-node GUI/API
     cli.py         serve/register/measure/revalue/balance/audit/export
     static/        mint-node browser UI assets
