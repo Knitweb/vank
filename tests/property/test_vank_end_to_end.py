@@ -71,7 +71,7 @@ def test_full_election_flow_real_signed_ballots():
                         scope_nullifier=ticket.scope_nullifier, cast_at=NOW)
         att = vb.emit(ballot, ticket, priv)
         assert att.verify(author_field="actor")          # each ballot is really signed
-        ballot_records.append(att.record)
+        ballot_records.append(att)                       # signed ballots are counted
 
     result = w.authority.certify_result(poll.record, ballot_records)
     assert result.verify(author_field="authority")

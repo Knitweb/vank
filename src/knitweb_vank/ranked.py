@@ -22,6 +22,7 @@ from knitweb.fabric.attest import Attestation, attest
 from knitweb.fabric.web import Web
 from knitweb.personhood.gate import PersonhoodTicket
 from .poll import POLL_KIND
+from .signed import collect_signed, signed_records
 
 __all__ = [
     "RANKED_BALLOT_KIND",
@@ -92,16 +93,8 @@ def emit_ranked_ballot(ballot: RankedBallot, ticket: PersonhoodTicket, voter_pri
 
 
 def collect_ranked_ballots(web: Web, scope: str, poll_id: str) -> List[dict]:
-    """Read every ``vbank-ranked-ballot`` record for ``(scope, poll_id)`` from a woven Web."""
-    found = [
-        record
-        for record in web.nodes.values()
-        if record.get("kind") == RANKED_BALLOT_KIND
-        and record.get("scope") == scope
-        and record.get("poll_id") == poll_id
-    ]
-    found.sort(key=canonical.cid)
-    return found
+    """Read every validly signed ``vbank-ranked-ballot`` envelope for ``(scope, poll_id)``."""
+    return collect_signed(web, RANKED_BALLOT_KIND, scope, poll_id)
 
 
 def _ranked_choices(ballots: List[dict], options: int) -> Dict[str, Tuple[int, ...]]:
@@ -200,8 +193,9 @@ def instant_runoff(ballots: List[dict], options: int,
     return record
 
 
-def _in_window_ranked(poll_record: dict, ballots: List[dict]) -> List[dict]:
-    """Well-formed ranked ballots for THIS poll, cast inside its window.
+def _in_window_ranked(poll_record: dict, ballots: List[dict],
+                      tickets: list | None = None) -> List[dict]:
+    """Well-formed, validly signed ranked ballots for THIS poll, cast inside its window.
 
     A malformed/foreign/out-of-range ranked ballot is SKIPPED, never fatal — one admitted bad
     ballot must not block certification (the append-only fabric cannot prevent its emission). The
@@ -215,7 +209,7 @@ def _in_window_ranked(poll_record: dict, ballots: List[dict]) -> List[dict]:
     opens_at = poll_record["opens_at"]
     closes_at = poll_record["closes_at"]
     in_window: List[dict] = []
-    for ballot in ballots:
+    for ballot in signed_records(ballots, tickets):
         if ballot.get("kind") != RANKED_BALLOT_KIND:
             continue
         if ballot.get("scope") != scope or ballot.get("poll_id") != poll_id:
@@ -237,9 +231,14 @@ def _in_window_ranked(poll_record: dict, ballots: List[dict]) -> List[dict]:
 
 
 def ranked_result_record(poll_record: dict, ballots: List[dict], authority_addr: str,
-                         weights: Dict[str, int] | None = None) -> dict:
-    """The deterministic ``vbank-ranked-result`` record — pure, unsigned, poll-linked."""
-    in_window = _in_window_ranked(poll_record, ballots)
+                         weights: Dict[str, int] | None = None,
+                         tickets: list | None = None) -> dict:
+    """The deterministic ``vbank-ranked-result`` record — pure, unsigned, poll-linked.
+
+    ``ballots`` are signed envelopes; unsigned ones are skipped. ``tickets`` ticket-gate the poll
+    (see :mod:`knitweb_vank.signed`).
+    """
+    in_window = _in_window_ranked(poll_record, ballots, tickets)
     irv = instant_runoff(in_window, poll_record["options"], weights)
     record = {
         "kind": RANKED_RESULT_KIND,
@@ -259,17 +258,19 @@ def ranked_result_record(poll_record: dict, ballots: List[dict], authority_addr:
 
 
 def certify_ranked_result(poll_record: dict, ballots: List[dict], authority_priv: str,
-                          weights: Dict[str, int] | None = None) -> Attestation:
+                          weights: Dict[str, int] | None = None,
+                          tickets: list | None = None) -> Attestation:
     """Sign a ranked (IRV) result (only the poll's defining authority may certify it)."""
     authority_addr = crypto.address(crypto.public_from_private(authority_priv))
     if poll_record.get("authority") != authority_addr:
         raise ValueError("only the defining authority may certify this ranked result")
-    record = ranked_result_record(poll_record, ballots, authority_addr, weights)
+    record = ranked_result_record(poll_record, ballots, authority_addr, weights, tickets)
     return attest(record, authority_priv, author_field="authority")
 
 
 def verify_ranked_result(result_record: dict, poll_record: dict, ballots: List[dict],
-                         weights: Dict[str, int] | None = None) -> bool:
+                         weights: Dict[str, int] | None = None,
+                         tickets: list | None = None) -> bool:
     """True iff ``result_record`` is the honest IRV result for these inputs (recomputation)."""
     if not isinstance(result_record, dict) or not isinstance(poll_record, dict):
         return False
@@ -278,16 +279,18 @@ def verify_ranked_result(result_record: dict, poll_record: dict, ballots: List[d
     if poll_record.get("authority") != result_record.get("authority"):
         return False
     try:
-        expected = ranked_result_record(poll_record, ballots, result_record["authority"], weights)
+        expected = ranked_result_record(poll_record, ballots, result_record["authority"], weights,
+                                        tickets)
     except (ValueError, KeyError, TypeError):
         return False
     return expected == result_record
 
 
 def audit_ranked_result(result_att: Attestation, poll_record: dict, ballots: List[dict],
-                        weights: Dict[str, int] | None = None) -> bool:
+                        weights: Dict[str, int] | None = None,
+                        tickets: list | None = None) -> bool:
     """Full audit: the ranked result is validly authority-signed AND recomputes from the inputs."""
     return (
         result_att.verify(author_field="authority")
-        and verify_ranked_result(result_att.record, poll_record, ballots, weights)
+        and verify_ranked_result(result_att.record, poll_record, ballots, weights, tickets)
     )

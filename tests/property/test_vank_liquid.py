@@ -3,7 +3,9 @@
 import pytest
 
 from knitweb.core import crypto
+from knitweb.fabric.attest import attest
 from knitweb_vank import (
+    envelope,
     BALLOT_KIND,
     DELEGATION_KIND,
     LIQUID_RESULT_KIND,
@@ -40,6 +42,13 @@ def _deleg(delegator_nf: str, delegate_nf: str, seq: int = 0) -> dict:
         "actor": "pls1" + delegator_nf[:16], "scope_nullifier": delegator_nf,
         "delegate_nullifier": delegate_nf, "seq": seq,
     }
+
+
+def _signed(record: dict) -> dict:
+    """Sign ``record`` with a test key derived from its nullifier; return the envelope."""
+    priv = crypto.sha256(b"test-voter-key:" + record["scope_nullifier"].encode()).hex()
+    record = dict(record, actor=crypto.address(crypto.public_from_private(priv)))
+    return envelope(attest(record, priv, author_field="actor"))
 
 
 # ── resolve_liquid algorithm ─────────────────────────────────────────────────
@@ -132,8 +141,8 @@ def _poll(authority_priv):
 def test_certified_liquid_result():
     authority_priv, _ = crypto.generate_keypair()
     poll = _poll(authority_priv)
-    ballots = [_ballot(_nf("b"), 1), _ballot(_nf("c"), 2)]
-    delegations = [_deleg(_nf("a"), _nf("b"))]  # a -> b (votes 1)
+    ballots = [_signed(_ballot(_nf("b"), 1)), _signed(_ballot(_nf("c"), 2))]
+    delegations = [_signed(_deleg(_nf("a"), _nf("b")))]  # a -> b (votes 1)
     att = certify_liquid_result(poll.record, ballots, delegations, authority_priv)
     assert att.verify(author_field="authority")
     assert att.record["kind"] == LIQUID_RESULT_KIND
@@ -149,9 +158,9 @@ def test_certified_liquid_result():
 def test_cross_poll_or_scope_delegation_does_not_inflate():
     authority_priv, _ = crypto.generate_keypair()
     poll = _poll(authority_priv)  # scope SCOPE, poll_id POLL
-    ballots = [_ballot(_nf("a"), 0)]
-    foreign_poll = dict(_deleg(_nf("b"), _nf("a")), poll_id="OTHER-POLL")
-    foreign_scope = dict(_deleg(_nf("c"), _nf("a")), scope="OTHER-SCOPE")
+    ballots = [_signed(_ballot(_nf("a"), 0))]
+    foreign_poll = _signed(dict(_deleg(_nf("b"), _nf("a")), poll_id="OTHER-POLL"))
+    foreign_scope = _signed(dict(_deleg(_nf("c"), _nf("a")), scope="OTHER-SCOPE"))
     att = certify_liquid_result(poll.record, ballots, [foreign_poll, foreign_scope], authority_priv)
     assert att.record["results"] == [[0, 1]]   # foreign delegations ignored (not [[0,3]])
     assert att.record["delegations"] == 0
@@ -170,13 +179,13 @@ def test_verify_liquid_result_rejects_non_dict():
 def test_certified_liquid_result_commits_audit_roots():
     authority_priv, _ = crypto.generate_keypair()
     poll = _poll(authority_priv)
-    ballots = [_ballot(_nf("a"), 0)]
-    delegations = [_deleg(_nf("b"), _nf("a"))]
+    ballots = [_signed(_ballot(_nf("a"), 0))]
+    delegations = [_signed(_deleg(_nf("b"), _nf("a")))]
     att = certify_liquid_result(poll.record, ballots, delegations, authority_priv)
     assert crypto.is_valid_hex(att.record["ballot_root"], 32)
     assert crypto.is_valid_hex(att.record["delegation_root"], 32)
     # the ballot_root commits to the counted set: adding a counted ballot changes it
-    att2 = certify_liquid_result(poll.record, ballots + [_ballot(_nf("c"), 1)],
+    att2 = certify_liquid_result(poll.record, ballots + [_signed(_ballot(_nf("c"), 1))],
                                  delegations, authority_priv)
     assert att2.record["ballot_root"] != att.record["ballot_root"]
 
@@ -194,7 +203,8 @@ def test_only_authority_certifies_liquid_result():
 def test_liquid_result_excludes_out_of_window_ballots():
     authority_priv, _ = crypto.generate_keypair()
     poll = _poll(authority_priv)  # window [0, 10)
-    ballots = [_ballot(_nf("b"), 1), dict(_ballot(_nf("c"), 2), cast_at=999)]  # c is out of window
+    ballots = [_signed(_ballot(_nf("b"), 1)),
+               _signed(dict(_ballot(_nf("c"), 2), cast_at=999))]  # c is out of window
     att = certify_liquid_result(poll.record, ballots, [], authority_priv)
     assert att.record["results"] == [[1, 1]]
     assert att.record["direct_voters"] == 1
