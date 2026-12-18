@@ -9,6 +9,7 @@ from http.server import HTTPServer
 import pytest
 
 import vank.server as srv
+from vank.trust import ENV_VAR, did_key_from_public_key
 
 REGISTER = {
     "kvk_number": "12345678",
@@ -28,7 +29,10 @@ MEASURE = {
 
 @pytest.fixture
 def api(tmp_path, monkeypatch):
-    monkeypatch.setattr(srv, "_app", srv._MintApp(str(tmp_path / "state.json"), demo_authority=True))
+    app = srv._MintApp(str(tmp_path / "state.json"), demo_authority=True)
+    monkeypatch.setattr(srv, "_app", app)
+    # the mint only accepts grants from trusted authorities; trust this test's demo authority
+    monkeypatch.setenv(ENV_VAR, did_key_from_public_key(app.state.authority.keypair.public_key))
     httpd = HTTPServer(("127.0.0.1", 0), srv._Handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
