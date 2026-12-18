@@ -7,7 +7,15 @@ from dataclasses import replace
 import pytest
 
 from vank import cli
-from vank.core import MintAuthority, MintEvent, MintNode, unit_key, verify_report
+from vank.core import (
+    MintAuthority,
+    MintEvent,
+    MintNode,
+    load_state,
+    save_state,
+    unit_key,
+    verify_report,
+)
 from vank.crypto import content_hash, generate_keypair, sign_payload
 from vank.trust import (
     ENV_VAR,
@@ -15,6 +23,7 @@ from vank.trust import (
     TrustConfigError,
     _b58encode,
     did_key_from_public_key,
+    mask_entry,
     public_key_from_did_key,
     resolve_trusted_authorities,
 )
@@ -238,12 +247,102 @@ def test_cli_authorities_lists_and_validates(monkeypatch, capsys):
     cli.main(["authorities"])
     out = capsys.readouterr().out
     assert "1 entry(ies)" in out and f"ok       {good}" in out
+    assert out.rstrip().endswith("1 trusted mint authority(ies) configured")
 
     monkeypatch.setenv(ENV_VAR, f"{good},did:web:example.org")
     with pytest.raises(SystemExit) as exc:
         cli.main(["authorities"])
     assert "1 invalid" in str(exc.value.code)
-    assert "INVALID  did:web:example.org" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "INVALID  did:web:\u2026 (19 chars)  not a did:key" in out
+    assert "example.org" not in out
+
+
+def test_cli_never_echoes_an_invalid_entry(monkeypatch, capsys, tmp_path):
+    pasted = "MC4CAQAwBQYDK2VwBCIEIGJ1dCBub3QgYSByZWFsIGtleSwganVzdCBhIHRlc3Q="  # a pasted secret
+    monkeypatch.setenv(ENV_VAR, pasted)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["authorities"])
+    out = capsys.readouterr().out
+    assert pasted not in out and pasted not in str(exc.value.code)
+    assert pasted[8:16] not in out
+    assert f"MC4CAQAw\u2026 ({len(pasted)} chars)" in out
+
+    monkeypatch.setattr(cli, "serve", lambda **_kw: None)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["serve"])
+    assert pasted[8:16] not in str(exc.value.code)
+    assert str(exc.value.code).startswith(f"invalid {ENV_VAR}: entry 1 (MC4CAQAw\u2026")
+
+    with pytest.raises(TrustConfigError) as err:
+        resolve_trusted_authorities([pasted])
+    assert pasted[8:16] not in str(err.value)
+
+    _auth, node = _registered()
+    node.trusted_authorities = [pasted]
+    assert all(pasted[8:16] not in e for e in node.audit()["errors"])
+
+
+def test_mask_entry_hides_short_entries_too():
+    assert mask_entry("hunter2") == "hun\u2026 (7 chars)"
+    assert mask_entry("a\nb\tcdefghijklmn") == "a?b?cdef\u2026 (16 chars)"
+
+
+def test_duplicates_are_counted_once_everywhere(monkeypatch, capsys):
+    did = _did(MintAuthority(generate_keypair()))
+    other = _did(MintAuthority(generate_keypair()))
+    monkeypatch.setenv(ENV_VAR, f"{did},{other},{did}")
+    assert len(resolve_trusted_authorities()) == 2
+    cli.main(["authorities"])
+    out = capsys.readouterr().out
+    assert f"3  warning  {did}  repeats entry 1; ignored" in out
+    assert out.rstrip().endswith("2 trusted mint authority(ies) configured")
+
+    monkeypatch.setattr(cli, "serve", lambda **_kw: None)
+    cli.main(["serve"])
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "Vank Mint Node: 2 trusted mint authority(ies) configured"
+    assert "entry 3 repeats entry 1" in captured.err
+
+
+def test_truncated_or_extended_did_reports_its_length():
+    did = _did(MintAuthority(generate_keypair()))
+    for broken in (did[:-3], did[:-1], did + "x"):
+        with pytest.raises(TrustConfigError, match=f"has 56 characters, this one has {len(broken)}"):
+            resolve_trusted_authorities([broken])
+
+
+def test_cli_audit_exits_non_zero_when_not_ok(tmp_path, monkeypatch, capsys):
+    state_path = tmp_path / "node.json"
+    state = load_state(state_path)
+    monkeypatch.setenv(ENV_VAR, _did(state.authority))
+    save_state(state, state_path)
+    cli.main(["--state", str(state_path), "register", "--kvk", "1", "--lab", "L",
+              "--custody", "C", "--material", "vanadium"])
+    cli.main(["--state", str(state_path), "audit"])          # ok: returns normally
+    assert '"ok": true' in capsys.readouterr().out
+    monkeypatch.setenv(ENV_VAR, _did(MintAuthority(generate_keypair())))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--state", str(state_path), "audit"])
+    assert exc.value.code == 1
+    assert '"ok": false' in capsys.readouterr().out
+
+
+def test_cli_register_explains_an_untrusted_demo_authority(tmp_path, monkeypatch):
+    state_path = tmp_path / "node.json"
+    state = load_state(state_path)
+    save_state(state, state_path)
+    monkeypatch.setenv(ENV_VAR, _did(MintAuthority(generate_keypair())))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--state", str(state_path), "register", "--kvk", "1", "--lab", "L",
+                  "--custody", "C", "--material", "vanadium"])
+    message = str(exc.value.code)
+    assert _did(state.authority) in message
+    assert "vank grant sign" in message and "vank install-grant" in message
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--state", str(tmp_path / "other.json"), "register", "--no-demo-authority",
+                  "--kvk", "1", "--lab", "L", "--custody", "C", "--material", "vanadium"])
+    assert "vank grant sign" in str(exc.value.code)
 
 
 def test_cli_serve_logs_authority_count_only(monkeypatch, capsys):

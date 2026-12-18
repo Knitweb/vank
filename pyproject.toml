@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Knitweb", email = "develuse@gmail.com" }]
-dependencies = ["cryptography>=42", "knitweb>=0.6.0"]
+dependencies = ["cryptography>=42", "bcrypt>=4", "knitweb>=0.6.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

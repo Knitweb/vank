@@ -31,6 +31,7 @@ from vank.trust import (
 
 __all__ = [
     "DEFAULT_UG_PER_TOKEN",
+    "GrantRecord",
     "MintGrant",
     "MintEvent",
     "MintAuthority",
@@ -256,11 +257,42 @@ class MintAuthority:
             "expires_at": expires_at,
         }
         grant_id = content_hash({"type": "vank.mint_grant.id.v1", **payload})
-        grant = MintGrant(grant_id=grant_id, **payload, signature="")
+        # Same field types as MintGrant.from_dict, so a grant equals its own round trip.
+        grant = MintGrant(grant_id=grant_id, **{**payload, "materials": clean_materials},
+                          signature="")
         return MintGrant(
             **{k: v for k, v in grant.__dict__.items() if k != "signature"},
             signature=sign_payload(self.keypair.private_key, grant.payload()),
         )
+
+
+@dataclass(frozen=True)
+class GrantRecord:
+    """A grant in a node's grant history.
+
+    ``valid_from`` is the node time from which the grant is the active grant. A later record
+    supersedes it from its own ``valid_from``; events made before that keep their grant.
+    """
+
+    grant: MintGrant
+    valid_from: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"grant": self.grant.to_dict(), "valid_from": self.valid_from}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "GrantRecord":
+        return cls(grant=MintGrant.from_dict(data["grant"]), valid_from=int(data["valid_from"]))
+
+
+def _history_from(data: dict[str, Any]) -> list[GrantRecord]:
+    """Grant history from a state or report dict; older files only carry ``grant``."""
+    if data.get("grant_history"):
+        return [GrantRecord.from_dict(r) for r in data["grant_history"]]
+    if data.get("grant"):
+        grant = MintGrant.from_dict(data["grant"])
+        return [GrantRecord(grant, grant.issued_at)]
+    return []
 
 
 class MintNode:
@@ -271,9 +303,13 @@ class MintNode:
         grant: MintGrant | None = None,
         events: list[MintEvent] | None = None,
         trusted_authorities: Iterable[str] | str | None = None,
+        grant_history: list[GrantRecord] | None = None,
     ) -> None:
         self.producer_keypair = producer_keypair
-        self.grant = grant
+        # Every grant this node has used, oldest first; the last one is the active grant.
+        self.grant_history: list[GrantRecord] = list(grant_history or [])
+        if grant is not None and (self.grant is None or self.grant.grant_id != grant.grant_id):
+            self.grant_history.append(GrantRecord(grant, grant.issued_at))
         self.events = events or []
         # did:key entries of the authorities whose grants this node accepts. None reads
         # VANK_TRUSTED_AUTHORITIES; an empty list keeps the mint closed.
@@ -282,6 +318,11 @@ class MintNode:
     @property
     def producer_public_key(self) -> str:
         return self.producer_keypair.public_key
+
+    @property
+    def grant(self) -> MintGrant | None:
+        """The active grant: the most recent entry of the grant history."""
+        return self.grant_history[-1].grant if self.grant_history else None
 
     def untrusted_reason(self, grant: MintGrant) -> str | None:
         """Why ``grant``'s authority is not trusted, or None when it is."""
@@ -300,7 +341,16 @@ class MintNode:
             raise ValueError(reason)
         if not grant.verify():
             raise ValueError("grant signature is invalid")
-        self.grant = grant
+        active = self.grant
+        if active is not None and active.grant_id == grant.grant_id:
+            return
+        if any(r.grant.grant_id == grant.grant_id for r in self.grant_history):
+            raise ValueError("grant was already superseded on this node")
+        if active is not None and grant.issued_at < active.issued_at:
+            raise ValueError("grant is older than the active grant")
+        valid_from = max(_now(), grant.issued_at,
+                         self.grant_history[-1].valid_from if self.grant_history else 0)
+        self.grant_history.append(GrantRecord(grant, valid_from))
 
     def register(
         self,
@@ -410,19 +460,20 @@ class MintNode:
         return state
 
     def audit(self) -> dict[str, Any]:
+        """Re-check every stored event against the grant that was active when it was made."""
         errors: list[str] = []
+        history = self.grant_history
         grant = self.grant
         if grant is None:
             errors.append("missing mint grant")
         else:
-            try:
-                reason = self.untrusted_reason(grant)
-            except TrustConfigError as exc:
-                reason = f"invalid trusted authority configuration: {exc}"
+            reason = self._trust_error(grant)
             if reason:
                 errors.append(reason)
             if not grant.verify():
                 errors.append("invalid mint grant signature")
+        position = {r.grant.grant_id: k for k, r in enumerate(history)}
+        checked_superseded: set[int] = set()
         seen_mints: set[str] = set()
         seen_assays: set[str] = set()
         running_units: dict[str, int] = {}
@@ -430,13 +481,28 @@ class MintNode:
             prefix = f"event[{idx}]"
             if not event.verify():
                 errors.append(f"{prefix}: invalid signature or event_id")
-            if grant and event.grant_id != grant.grant_id:
+            k = position.get(event.grant_id)
+            event_grant = history[k].grant if k is not None else None
+            if grant and event_grant is None:
                 errors.append(f"{prefix}: grant_id mismatch")
+            if k is not None and k + 1 < len(history):
+                # A superseded grant: check it once, and only while it was active.
+                if k not in checked_superseded:
+                    checked_superseded.add(k)
+                    reason = self._trust_error(event_grant)
+                    if reason:
+                        errors.append(f"grant[{k}]: {reason}")
+                    if not event_grant.verify(now=event_grant.issued_at):
+                        errors.append(f"grant[{k}]: invalid mint grant signature")
+                    if event_grant.producer_public_key != self.producer_public_key:
+                        errors.append(f"grant[{k}]: producer does not match this node")
+                if event.created_at > history[k + 1].valid_from:
+                    errors.append(f"{prefix}: grant was superseded before created_at")
             if event.contained_ug != event.mass_g * event.grade_ppm:
                 errors.append(f"{prefix}: contained_ug mismatch")
-            if grant:
-                errors.extend(f"{prefix}: {e}" for e in _grant_rule_errors(grant, event))
-                expected_tokens = event.contained_ug // grant.ug_per_token
+            if event_grant:
+                errors.extend(f"{prefix}: {e}" for e in _grant_rule_errors(event_grant, event))
+                expected_tokens = event.contained_ug // event_grant.ug_per_token
                 if event.event_type == "assay_mint":
                     if event.tokens_delta != expected_tokens:
                         errors.append(f"{prefix}: mint token math mismatch")
@@ -469,11 +535,18 @@ class MintNode:
             "grant_id": self.grant.grant_id if self.grant else None,
         }
 
+    def _trust_error(self, grant: MintGrant) -> str | None:
+        try:
+            return self.untrusted_reason(grant)
+        except TrustConfigError as exc:
+            return f"invalid trusted authority configuration: {exc}"
+
     def export_report(self) -> dict[str, Any]:
         return {
             "type": "vank.report.v1",
             "producer_public_key": self.producer_public_key,
             "grant": self.grant.to_dict() if self.grant else None,
+            "grant_history": [r.to_dict() for r in self.grant_history],
             "events": [e.to_dict() for e in self.events],
             "balance": self.balance(),
             "audit": self.audit(),
@@ -570,15 +643,15 @@ class VankState:
                 self.authority.keypair.public_key if self.authority else None
             ),
             "grant": self.node.grant.to_dict() if self.node.grant else None,
+            "grant_history": [r.to_dict() for r in self.node.grant_history],
             "events": [e.to_dict() for e in self.node.events],
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "VankState":
         producer = KeyPair(data["producer_private_key"], data["producer_public_key"])
-        grant = MintGrant.from_dict(data["grant"]) if data.get("grant") else None
         events = [MintEvent.from_dict(e) for e in data.get("events", [])]
-        node = MintNode(producer, grant=grant, events=events)
+        node = MintNode(producer, events=events, grant_history=_history_from(data))
         authority = None
         if data.get("authority_private_key") and data.get("authority_public_key"):
             authority = MintAuthority(
@@ -632,12 +705,15 @@ def verify_report(
     grant = MintGrant.from_dict(grant_data)
     if not grant.verify():
         errors.append("invalid grant")
+    history = _history_from(report)
+    if not history or history[-1].grant != grant:
+        return {"ok": False, "errors": ["grant does not match the grant history"]}
     producer = KeyPair(private_key="", public_key=grant.producer_public_key)
     node = MintNode(
         producer,
-        grant=grant,
         events=[MintEvent.from_dict(e) for e in report.get("events", [])],
         trusted_authorities=trusted_authorities,
+        grant_history=history,
     )
     audit = node.audit()
     errors.extend(audit["errors"])
