@@ -178,7 +178,7 @@ h3{color:#6c63ff;margin-bottom:8px;font-size:13px;font-weight:600}
         <input id="v_pw" type="password" placeholder="Set vault password">
         <label>Hint (plaintext — zichtbaar / visible)</label>
         <input id="v_hint_in" placeholder="Password hint">
-        <div class="hint">Note: vault values are only obfuscated (base64), not encrypted. Anyone with access to this browser profile can read them; do not store high-value secrets here.</div>
+        <div class="hint">Note: vault values are encrypted at rest (AES-256-GCM, PBKDF2-derived key) before being written to this browser's local storage — not just obfuscated. That protects the data sitting in local storage, but this is still JavaScript running in a browser tab: a compromised browser, a malicious browser extension, or an XSS bug on this page while the vault is unlocked can still read decrypted values from memory. This is not a substitute for a dedicated secrets manager for high-value secrets.</div>
         <button onclick="setVaultPw()">Wachtwoord instellen / Set password</button>
       </div>
       <div id="vault_lock_ui" style="display:none">
@@ -255,7 +255,7 @@ const LS = {
 // Escape text before it is placed in an HTML template.
 const esc = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
   .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-let vaultUnlocked = false, vaultPw = '';
+let vaultUnlocked = false, vaultPw = '', vaultKey = null;
 
 // ── Tab navigation ─────────────────────────────────────────────────────────
 function showTab(i) {
@@ -524,48 +524,156 @@ function exportJSON() {
   download('fieldledger_export.json', JSON.stringify(data, null, 2), 'application/json');
 }
 
+// ── Vault crypto ─────────────────────────────────────────────────────────
+// Real client-side encryption via the browser's Web Crypto API: PBKDF2
+// (SHA-256, 150k iterations) derives an AES-256-GCM key from the vault
+// password; a random salt (kept with the vault-level check record) and a
+// fresh random IV per entry are stored in clear alongside the ciphertext —
+// neither salt nor IV is secret. Wrong-password / tampered-data decryption
+// fails via the GCM authentication tag rather than returning garbage.
+const VAULT_PBKDF2_ITERATIONS = 150000;
+const VAULT_CHECK_PLAINTEXT = 'fieldledger_vault_check_v2';
+
+function b64FromBytes(bytes) {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+function bytesFromB64(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function deriveVaultKey(password, saltBytes) {
+  const baseKey = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltBytes, iterations: VAULT_PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    baseKey, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+async function vaultEncryptWithKey(key, plaintextStr) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ctBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv },
+    key, new TextEncoder().encode(plaintextStr));
+  return { iv: b64FromBytes(iv), ct: b64FromBytes(new Uint8Array(ctBuf)) };
+}
+
+// Throws (GCM auth-tag failure) on wrong key / corrupted ciphertext.
+async function vaultDecryptWithKey(key, rec) {
+  const iv = bytesFromB64(rec.iv);
+  const ct = bytesFromB64(rec.ct);
+  const ptBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+  return new TextDecoder().decode(ptBuf);
+}
+
 // ── Vault ──────────────────────────────────────────────────────────────────
-function setVaultPw() {
+async function setVaultPw() {
   const pw   = document.getElementById('v_pw').value;
   const hint = document.getElementById('v_hint_in').value;
   if (!pw) { alert('Password required / Wachtwoord vereist'); return; }
-  LS.set('vault_hash', btoa(unescape(encodeURIComponent(pw + '::fieldledger_v1'))));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key  = await deriveVaultKey(pw, salt);
+  const check = await vaultEncryptWithKey(key, VAULT_CHECK_PLAINTEXT);
+  LS.set('vault_check', { salt: b64FromBytes(salt), iv: check.iv, ct: check.ct });
   LS.set('vault_hint', hint);
-  vaultPw = pw; vaultUnlocked = true;
+  vaultPw = pw; vaultKey = key; vaultUnlocked = true;
   document.getElementById('vault_set_ui').style.display = 'none';
   document.getElementById('vault_lock_ui').style.display = 'block';
   document.getElementById('vault_entry_ui').style.display = 'block';
   renderVault();
 }
 
-function unlockVault() {
-  const pw     = document.getElementById('v_unlock_pw').value;
-  const stored = LS.get('vault_hash');
-  if (stored && btoa(unescape(encodeURIComponent(pw + '::fieldledger_v1'))) === stored) {
+async function unlockVault() {
+  const pw = document.getElementById('v_unlock_pw').value;
+  const checkRec = LS.get('vault_check');
+
+  if (checkRec) {
+    const salt = bytesFromB64(checkRec.salt);
+    const key  = await deriveVaultKey(pw, salt);
+    try {
+      const plain = await vaultDecryptWithKey(key, checkRec);
+      if (plain !== VAULT_CHECK_PLAINTEXT) throw new Error('check mismatch');
+    } catch {
+      alert('Wrong password / Onjuist wachtwoord');
+      return;
+    }
+    vaultPw = pw; vaultKey = key; vaultUnlocked = true;
+    document.getElementById('vault_entry_ui').style.display = 'block';
+    renderVault();
+    return;
+  }
+
+  // Legacy pre-encryption vault (base64 "obfuscation" only, no vault_check
+  // yet). Verify with the old check, then migrate entries to real AES-GCM
+  // encryption in place so existing data survives the upgrade.
+  const legacyHash = LS.get('vault_hash');
+  if (legacyHash) {
+    if (btoa(unescape(encodeURIComponent(pw + '::fieldledger_v1'))) !== legacyHash) {
+      alert('Wrong password / Onjuist wachtwoord');
+      return;
+    }
+    await migrateLegacyVault(pw);
     vaultPw = pw; vaultUnlocked = true;
     document.getElementById('vault_entry_ui').style.display = 'block';
     renderVault();
-  } else { alert('Wrong password / Onjuist wachtwoord'); }
+    return;
+  }
+
+  alert('Wrong password / Onjuist wachtwoord');
+}
+
+// One-time upgrade path: decode old base64 "obfuscated" entries (trivial —
+// they were never actually encrypted) and re-save them under real AES-GCM
+// encryption, then drop the old weak check hash. No existing vault data is
+// lost by moving to real encryption.
+async function migrateLegacyVault(pw) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key  = await deriveVaultKey(pw, salt);
+
+  const entries = LS.get('vault_entries') || [];
+  for (const e of entries) {
+    if (e.enc && !e.ct) {
+      let value = '';
+      try {
+        value = decodeURIComponent(escape(atob(e.enc))).split('::').slice(1).join('::');
+      } catch { value = ''; }
+      const rec = await vaultEncryptWithKey(key, value);
+      delete e.enc;
+      e.iv = rec.iv; e.ct = rec.ct;
+    }
+  }
+  LS.set('vault_entries', entries);
+
+  const check = await vaultEncryptWithKey(key, VAULT_CHECK_PLAINTEXT);
+  LS.set('vault_check', { salt: b64FromBytes(salt), iv: check.iv, ct: check.ct });
+  localStorage.removeItem('fl_vault_hash');
+
+  vaultKey = key;
 }
 
 function lockVault() {
-  vaultPw = ''; vaultUnlocked = false;
+  vaultPw = ''; vaultUnlocked = false; vaultKey = null;
   document.getElementById('vault_entry_ui').style.display = 'none';
   document.getElementById('v_unlock_pw').value = '';
   renderVault();
 }
 
-function addVaultEntry() {
-  if (!vaultUnlocked) { alert('Unlock vault first'); return; }
+async function addVaultEntry() {
+  if (!vaultUnlocked || !vaultKey) { alert('Unlock vault first'); return; }
   const key = document.getElementById('v_key').value.trim();
   const val = document.getElementById('v_val').value;
   if (!key) { alert('Key name required'); return; }
+  const rec = await vaultEncryptWithKey(vaultKey, val);
   const entry = {
     id:   Date.now(),
     key,
     kind: document.getElementById('v_kind').value,
     ts:   new Date().toISOString(),
-    enc:  btoa(unescape(encodeURIComponent(vaultPw + '::' + val))),
+    iv:   rec.iv,
+    ct:   rec.ct,
   };
   const a = LS.get('vault_entries') || [];
   a.push(entry);
@@ -581,8 +689,8 @@ function removeVaultEntry(id) {
 }
 
 function renderVault() {
-  const stored = LS.get('vault_hash');
-  if (stored) {
+  const hasVault = !!LS.get('vault_check') || !!LS.get('vault_hash');
+  if (hasVault) {
     document.getElementById('vault_set_ui').style.display = 'none';
     document.getElementById('vault_lock_ui').style.display = 'block';
   }
@@ -597,21 +705,34 @@ function renderVault() {
   const entries = LS.get('vault_entries') || [];
   let h = '<tr><th>Sleutel / Key</th><th>Soort</th><th>Tijdstip</th><th></th></tr>';
   for (const e of entries) {
+    const revealId = `vreveal_${Number(e.id)}`;
     const reveal = vaultUnlocked
-      ? ` <span style="color:#8b949e;font-size:10px">(${esc(decodeURIComponent(escape(atob(e.enc))).split('::').slice(1).join('::').slice(0,20))}…)</span>`
+      ? ` <span id="${revealId}" style="color:#8b949e;font-size:10px">(…)</span>`
       : '';
     h += `<tr><td>${esc(e.key)}${reveal}</td><td>${esc(e.kind)}</td><td>${esc(String(e.ts || '').slice(0,16))}</td>
           <td><button class="danger" onclick="removeVaultEntry(${Number(e.id)})">✕</button></td></tr>`;
   }
   document.getElementById('vault_table').innerHTML = h;
+
+  if (vaultUnlocked && vaultKey) {
+    for (const e of entries) {
+      vaultDecryptWithKey(vaultKey, e).then(val => {
+        const span = document.getElementById(`vreveal_${Number(e.id)}`);
+        if (span) span.textContent = `(${val.slice(0, 20)}…)`;
+      }).catch(() => {
+        const span = document.getElementById(`vreveal_${Number(e.id)}`);
+        if (span) span.textContent = '(decrypt error)';
+      });
+    }
+  }
 }
 
 function exportVault() {
   const data = {
-    vault_hash: LS.get('vault_hash'),
-    vault_hint: LS.get('vault_hint'),
-    entries:    LS.get('vault_entries') || [],
-    exported:   new Date().toISOString(),
+    vault_check: LS.get('vault_check'),
+    vault_hint:  LS.get('vault_hint'),
+    entries:     LS.get('vault_entries') || [],
+    exported:    new Date().toISOString(),
   };
   download('fieldledger_vault_backup.json', JSON.stringify(data, null, 2), 'application/json');
 }
