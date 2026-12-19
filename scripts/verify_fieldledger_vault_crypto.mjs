@@ -21,7 +21,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const htmlPath = path.join(__dirname, '..', 'src', 'vank', 'static', 'fieldledger.html');
 const html = fs.readFileSync(htmlPath, 'utf8');
 
-const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script\s*>/i);
 if (!scriptMatch) throw new Error('Could not find the <script> block in fieldledger.html');
 const code = scriptMatch[1];
 
