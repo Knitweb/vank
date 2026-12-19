@@ -21,9 +21,17 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const htmlPath = path.join(__dirname, '..', 'src', 'vank', 'static', 'fieldledger.html');
 const html = fs.readFileSync(htmlPath, 'utf8');
 
-const scriptMatch = html.match(/<script[^>]*>([\s\S]*?)<\/script\s*>/i);
-if (!scriptMatch) throw new Error('Could not find the <script> block in fieldledger.html');
-const code = scriptMatch[1];
+// Plain string search (not a regexp) for the one known, literal
+// `<script>...</script>` block in this specific local file — this is test
+// setup reading our own trusted fixture, not HTML sanitization/filtering.
+const OPEN_TAG = '<script>';
+const CLOSE_TAG = '</script>';
+const openIdx = html.indexOf(OPEN_TAG);
+const closeIdx = openIdx === -1 ? -1 : html.indexOf(CLOSE_TAG, openIdx + OPEN_TAG.length);
+if (openIdx === -1 || closeIdx === -1) {
+  throw new Error('Could not find the <script> block in fieldledger.html');
+}
+const code = html.slice(openIdx + OPEN_TAG.length, closeIdx);
 
 // ── Minimal DOM / localStorage stubs ────────────────────────────────────
 function makeElementStub() {
